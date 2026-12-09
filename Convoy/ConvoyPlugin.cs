@@ -21,6 +21,11 @@ namespace Convoy
         private SyncProgress? _planProgress;
         private Thread? _planThread;
         private volatile SyncPlan? _pendingPlan;
+        private volatile InstalledFileVerification? _pendingVerification;
+        private InstalledFileVerification? _verificationReport;
+        private bool _verifying;
+        private bool _verifiedRepair;
+        private bool _startupVerificationPending;
 
         // Confirmation UI state
         private SyncPlan? _plan;
@@ -66,11 +71,33 @@ namespace Convoy
                 () => StartRedownload(bundlesOnly: true),
                 () => StartRedownload(bundlesOnly: false),
                 () => _state == PluginState.Planning || _state == PluginState.Executing,
-                () => false // ponytail: in-raid detection, always allow for now — see spec
+                () => false, // ponytail: in-raid detection, always allow for now — see spec
+                StartVerification,
+                StartVerifiedRepair,
+                _config.VerifyInstalledFilesOnStartup
             );
             _panel.UpdateState(ConvoyState.Load());
 
+            StartStartupSync();
+        }
+
+        private void StartStartupSync()
+        {
+            _startupVerificationPending = _config!.VerifyInstalledFilesOnStartup.Value;
             StartPlanning();
+        }
+
+        private void TryStartStartupVerification()
+        {
+            if (!_startupVerificationPending) return;
+            if (_state == PluginState.RestartRequired || _state == PluginState.Retry)
+            {
+                _startupVerificationPending = false;
+                return;
+            }
+            if (_state != PluginState.Complete) return;
+            _startupVerificationPending = false;
+            StartVerification();
         }
 
         private Action? _retry;
@@ -158,6 +185,77 @@ namespace Convoy
             _state = PluginState.Planning;
         }
 
+        private void StartVerification()
+        {
+            if (_state == PluginState.Planning || _state == PluginState.Executing || _state == PluginState.RestartRequired
+                || _state == PluginState.AwaitingConfirmation) return;
+            _panel?.DeferDraftFlush();
+            _panel?.Close();
+            _retry = StartVerification;
+            _verifying = true;
+            _pendingVerification = null;
+            var progress = new SyncProgress();
+            _planProgress = progress;
+            _planThread = new Thread(() =>
+            {
+                try
+                {
+                    _pendingVerification = _engine!.VerifyInstalledFiles(progress);
+                    progress.Complete(SyncResult.UpToDate);
+                }
+                catch (OperationCanceledException) { progress.Complete(SyncResult.Cancelled); }
+                catch (Exception ex) { progress.Complete(SyncResult.Failed, ex.Message); }
+            }) { Name = "ConvoyVerify", IsBackground = true };
+            _state = PluginState.Planning;
+            _planThread.Start();
+        }
+
+        private void FinishVerification()
+        {
+            var progress = _planProgress!;
+            if (progress.Result == SyncResult.UpToDate && !progress.CancellationRequested && _pendingVerification != null)
+            {
+                _verificationReport = _pendingVerification;
+                _panel?.UpdateVerification(_verificationReport);
+                _panel?.UpdateCatalog(_verificationReport.Catalog);
+                _panel?.OpenStatus();
+                _state = PluginState.Complete;
+            }
+            else if (progress.Result == SyncResult.Cancelled || progress.CancellationRequested)
+            {
+                _panel?.OpenStatus();
+                _state = PluginState.Complete;
+            }
+            else
+            {
+                _retryMessage = progress.Error ?? "Verification failed; scan again before repairing";
+                _state = PluginState.Retry;
+            }
+            _verifying = false;
+            _pendingVerification = null;
+        }
+
+        private void StartVerifiedRepair(IReadOnlyList<string> confirmedPaths)
+        {
+            if (_verificationReport == null || _state != PluginState.Complete) return;
+            var report = _verificationReport;
+            var paths = confirmedPaths.ToArray();
+            _panel?.DeferDraftFlush();
+            _panel?.Close();
+            _retry = StartVerification;
+            _repairMode = true;
+            _verifiedRepair = true;
+            var progress = new SyncProgress();
+            _execProgress = progress;
+            _execThread = new Thread(() =>
+            {
+                var result = _engine!.ExecuteVerifiedRepair(report, paths, progress);
+                progress.Complete(result);
+            }) { Name = "ConvoyVerifiedRepair", IsBackground = true };
+            _state = PluginState.Executing;
+            _execThread.Start();
+        }
+
         private void Update()
         {
             // Suppress keybind while a modal overlay is showing
@@ -176,7 +274,13 @@ namespace Convoy
                     if (_planProgress != null && _planProgress.IsComplete)
                     {
                         var error = _planProgress.Error;
-                        HandlePlanResult(_pendingPlan, error);
+                        if (_verifying) FinishVerification();
+                        else if (_planProgress.Result == SyncResult.Cancelled || _planProgress.CancellationRequested)
+                        {
+                            _retryMessage = "Sync cancelled";
+                            _state = PluginState.Retry;
+                        }
+                        else HandlePlanResult(_pendingPlan, error);
                         _planThread = null;
                         _planProgress = null;
                         _pendingPlan = null;
@@ -198,6 +302,13 @@ namespace Convoy
                             outcome.QuartermasterVersion = _plan.Catalog.QuartermasterVersion;
                             outcome.ServerUrl = _plan.ServerUrl;
                         }
+                        if (_verifiedRepair && outcome.Result != SyncResult.Failed && outcome.Result != SyncResult.Cancelled
+                            && outcome.Result != SyncResult.Replan)
+                        {
+                            _verificationReport = null;
+                            _panel?.UpdateVerification(null);
+                        }
+                        _verifiedRepair = false;
                         _replacementNotice = outcome.Recovery;
                         _panel?.UpdateOutcome(outcome);
                         _panel?.RefreshState(ConvoyState.Load(), preserveDraft: _repairMode == true);
@@ -232,7 +343,7 @@ namespace Convoy
                     }
                     break;
             }
-
+            TryStartStartupVerification();
         }
 
         private void InitConfirmationUI(SyncPlan plan)

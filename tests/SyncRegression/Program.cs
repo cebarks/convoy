@@ -42,6 +42,41 @@ internal static class Program
         handler.GetField("SessionId")!.SetValue(null, "convoy-regression-fixture");
         var tests = new List<(string Name, Action<GameFixture> Run)>
         {
+            ("verification missing file late arrival", g => g.VerificationLateArrival()),
+            ("verification retained config history", g => g.VerificationConfigHistory(false)),
+            ("verification legacy config history", g => g.VerificationConfigHistory(true)),
+            ("verification selected path freshness", g => g.VerificationSelectedFreshness()),
+            ("verification startup default", g => g.VerificationStartup("default")),
+            ("verification startup opt-in", g => g.VerificationStartup("enabled")),
+            ("verification startup restart", g => g.VerificationStartup("restart")),
+            ("verification startup failure", g => g.VerificationStartup("failure")),
+            ("verification startup cancellation", g => g.VerificationStartup("cancel")),
+            ("verification setting persistence", g => g.VerificationSetting()),
+            ("verification dispatch preserves drafts", g => g.VerificationDispatch()),
+            ("verification cancelled report retained", g => g.VerificationCancelledReport()),
+            ("verification stale bytes", g => g.VerificationFence("bytes")),
+            ("verification stale state", g => g.VerificationFence("state")),
+            ("verification stale origin", g => g.VerificationFence("origin")),
+            ("verification stale publication", g => g.VerificationFence("publication")),
+            ("verification stale epoch", g => g.VerificationFence("epoch")),
+            ("verification corrupt download", g => g.VerificationFence("corrupt-download")),
+            ("verification duplicate selection", g => g.VerificationFence("duplicate")),
+            ("verification unknown selection", g => g.VerificationFence("unknown")),
+            ("verification cancellation", g => g.VerificationFence("cancel")),
+            ("verification late edit", g => g.VerificationFence("late-edit")),
+            ("verification matching", g => g.Verification("matching")),
+            ("verification corruption", g => g.Verification("corrupt")),
+            ("verification missing", g => g.Verification("missing")),
+            ("verification missing managed", g => g.Verification("managed")),
+            ("verification missing bundle", g => g.Verification("bundle")),
+            ("verification unowned", g => g.Verification("unowned")),
+            ("verification missing unowned", g => g.Verification("missing-unowned")),
+            ("verification config", g => g.Verification("config")),
+            ("verification missing config", g => g.Verification("missing-config")),
+            ("verification legacy", g => g.Verification("legacy")),
+            ("verification revision drift", g => g.Verification("revision")),
+            ("verification shared", g => g.Verification("shared")),
+            ("verification conflicting contributors", g => g.Verification("conflict")),
             ("v3 canonical xxh3-128 stream vectors", g => CanonicalHash128()),
             ("v2 resumes only unfinished object", g => g.Resume()),
             ("v2 second process does not acquire root", g => g.Exclusive()),
@@ -348,6 +383,194 @@ internal static class Program
         private SyncResult Run(SyncPlan plan, params long[] decline) => _engine.ExecuteSync(plan,
             plan.Installs.Concat(plan.Updates).Select(m => m.Id).Except(decline).ToList(), new HashSet<long>(decline), Array.Empty<ReplacementConsent>());
         private SyncResult Run() => Run(Plan());
+
+        public void VerificationLateArrival()
+        {
+            _server.Publish(Required());
+            Check(Run() == SyncResult.RestartRequired, "late-arrival fixture install failed");
+            File.Delete(Path.Combine(_root, First));
+            var before = ReadState();
+            var report = Verify();
+            var admissions = 0;
+            typeof(SyncEngine).GetProperty("AvailableSpace", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(_engine, (Func<string, long>)(_ =>
+                {
+                    if (Interlocked.Increment(ref admissions) == 2) Write(First, "restored locally");
+                    return long.MaxValue;
+                }));
+            var result = Repair(report, First);
+            Check(admissions >= 2, "late-arrival injection missed final admission");
+            Check(result == SyncResult.Failed && ReadIfPresent(First) == "restored locally" && ReadState() == before,
+                "missing-file repair overwrote a late restored file");
+        }
+
+        public void VerificationConfigHistory(bool legacy)
+        {
+            _server.Publish(Required().Add(Config, "defaults"));
+            Check(Run() == SyncResult.RestartRequired, "config-history install failed");
+            Write(Config, "local preferences");
+            if (!legacy)
+            {
+                _server.Publish(Required());
+                Check(Run() == SyncResult.UpToDate, "config-history update failed");
+            }
+            else
+            {
+                var state = ConvoyState.Load();
+                var record = state.Mods.Single().Files.Single(f => f.Path == Config);
+                record.Hash = "0123456789abcdef";
+                record.Sha256 = new string('a', 64);
+                state.Save();
+            }
+            var before = ReadState();
+            Write(First, "xyz");
+            var report = Verify();
+            Check(Issues(report).Count == 1 && IssueValue<bool>(Issues(report)[0], "CanRepair"),
+                "protected config history blocked repair of current DLL");
+            Check(Repair(report, First) == SyncResult.RestartRequired && ReadIfPresent(First) == "abc"
+                && ReadIfPresent(Config) == "local preferences" && ReadState() == before,
+                "config-history repair changed config evidence or did not repair DLL");
+        }
+
+        public void VerificationSelectedFreshness()
+        {
+            _server.Publish(Required().Add(Second, "def").Add(Managed, "ghi"));
+            Check(Run() == SyncResult.RestartRequired, "freshness fixture install failed");
+            Write(First, "xyz");
+            Write(Second, "uvw");
+            var report = Verify();
+            Write(Second, "restored independently");
+            Write(Managed, "clean path changed independently");
+            var before = ReadState();
+            Check(Repair(report, First) == SyncResult.RestartRequired && ReadIfPresent(First) == "abc"
+                && ReadIfPresent(Second) == "restored independently" && ReadIfPresent(Managed) == "clean path changed independently"
+                && ReadState() == before, "unselected changes blocked or were modified by selected repair");
+        }
+
+        private object Verify(SyncProgress? progress = null)
+        {
+            var method = typeof(SyncEngine).GetMethod("VerifyInstalledFiles");
+            Check(method != null, "installed-file verification is not implemented");
+            try { return method!.Invoke(_engine, new object[] { progress!, CancellationToken.None })!; }
+            catch (TargetInvocationException ex) { throw ex.InnerException!; }
+        }
+
+        private SyncResult Repair(object report, params string[] paths)
+        {
+            var method = typeof(SyncEngine).GetMethod("ExecuteVerifiedRepair");
+            Check(method != null, "confirmed verification repair is not implemented");
+            return (SyncResult)method!.Invoke(_engine, new object[] { report, paths, new SyncProgress(), CancellationToken.None })!;
+        }
+
+        private static List<object> Issues(object report) => ((System.Collections.IEnumerable)report.GetType()
+            .GetProperty("Issues")!.GetValue(report)!).Cast<object>().ToList();
+        private static T IssueValue<T>(object issue, string property) => (T)issue.GetType().GetProperty(property)!.GetValue(issue)!;
+
+        // Detects omitted scan/confirmation, unsafe ownership adoption, config writes, or forced retrieval of clean files.
+        public void Verification(string mode)
+        {
+            var path = mode == "managed" ? Managed : mode == "bundle" ? Bundle
+                : mode.Contains("config") ? Config : First;
+            var mod = new ManifestMod { Id = Id }.Add(path, "abc");
+            _server.Publish(mod);
+            Check(Run() == SyncResult.RestartRequired, "verification fixture install failed");
+            _server.ClearRequests();
+            var state = ConvoyState.Load();
+            var record = state.Mods.Single().Files.Single();
+            if (mode.Contains("unowned")) record.Owned = false;
+            if (mode == "legacy") { record.Hash = "0123456789abcdef"; record.Sha256 = new string('a', 64); }
+            if (mode == "shared" || mode == "conflict")
+            {
+                _server.Publish(mod, new ManifestMod { Id = Id + 1 }.Add(path, "abc"));
+                var shared = JsonConvert.DeserializeObject<ModState>(JsonConvert.SerializeObject(state.Mods.Single()))!;
+                shared.Id = Id + 1;
+                if (mode == "conflict") shared.Files.Single().Owned = false;
+                state.Mods.Add(shared);
+            }
+            state.Save();
+            if (mode == "revision") _server.Publish(new ManifestMod { Id = Id }.Add(path, "def"));
+            var missing = mode.StartsWith("missing", StringComparison.Ordinal) || mode == "managed" || mode == "bundle";
+            if (missing) File.Delete(Path.Combine(_root, path));
+            else if (mode != "matching" && mode != "revision" && mode != "legacy") Write(path, "xyz");
+            var before = ReadState();
+            var local = ReadIfPresent(path);
+            var chunks = 0;
+            var progress = new SyncProgress();
+            SetObserver(progress, "LocalHashChunk", (Action<string>)(_ => Interlocked.Increment(ref chunks)));
+            var report = Verify(progress);
+            var issues = Issues(report);
+            if (mode == "matching" || mode == "shared") Check(chunks == 1, "verification did not deduplicate installed-file reads");
+            Check(ReadState() == before && ReadIfPresent(path) == local, "verification mutated bytes or state");
+            _server.ExpectObjects();
+            if (mode == "matching" || mode.Contains("config") || mode == "revision")
+            {
+                Check(issues.Count == 0, "clean/config/update-required file incorrectly flagged");
+                if (mode == "revision") Check(((System.Collections.IEnumerable)report.GetType().GetProperty("RevisionChangedModIds")!
+                    .GetValue(report)!).Cast<object>().Count() == 1, "revision drift not reported");
+                return;
+            }
+            Check(issues.Count == 1 && IssueValue<string>(issues[0], "Path") == path, "missing or corrupt file not reported exactly once");
+            var blocked = mode.Contains("unowned") || mode == "legacy" || mode == "conflict";
+            Check(IssueValue<bool>(issues[0], "CanRepair") == !blocked, "incorrect repair authority");
+            var result = Repair(report, path);
+            if (blocked)
+                Check(result != SyncResult.Applied && result != SyncResult.RestartRequired && ReadIfPresent(path) == local,
+                    "protected finding was overwritten");
+            else
+            {
+                Check(result == (path == Bundle ? SyncResult.Applied : SyncResult.RestartRequired), "confirmed repair failed: " + result);
+                Check(ReadIfPresent(path) == "abc", "repair did not restore catalog bytes");
+            }
+            Check(ReadState() == before, "repair changed ownership, version or selection state");
+        }
+
+        // Detects stale or forged report authority and cancellation that leaks locks or writes files.
+        public void VerificationFence(string mode)
+        {
+            _server.Publish(Required());
+            Check(Run() == SyncResult.RestartRequired, "fence fixture install failed");
+            Write(First, "xyz");
+            var before = ReadState();
+            var report = Verify();
+            var paths = new[] { First };
+            if (mode == "bytes") Write(First, "late");
+            if (mode == "state") { var state = ConvoyState.Load(); state.SkippedMods.Add(Id); state.Save(); before = ReadState(); }
+            if (mode == "origin") Host("http://127.0.0.1:1");
+            if (mode == "publication") _server.Publish(Required().Add(Second, "def"));
+            if (mode == "duplicate") paths = new[] { First, First };
+            if (mode == "unknown") paths = new[] { Unrelated };
+            if (mode == "epoch") File.WriteAllText(Directory.GetFiles(Path.GetDirectoryName(StateFile)!, "root.lock", SearchOption.AllDirectories).Single(), new string('f', 32));
+            if (mode == "corrupt-download") { _server.Fault = "corrupt"; _server.FaultDigest = Abc; }
+            if (mode == "late-edit" || mode == "corrupt-download")
+                foreach (var data in Directory.GetFiles(Path.Combine(_root, "BepInEx/config/Convoy/transfer-v2"), "*.data", SearchOption.AllDirectories))
+                    File.Delete(data);
+            if (mode == "cancel")
+            {
+                var progress = new SyncProgress();
+                SetObserver(progress, "LocalHashChunk", (Action<string>)(_ => progress.TryCancel()));
+                var cancelled = false;
+                try { Verify(progress); } catch (OperationCanceledException) { cancelled = true; }
+                Check(cancelled && ReadState() == before && ReadIfPresent(First) == "xyz", "cancelled scan published or mutated data");
+                Check(Issues(Verify()).Count == 1, "cancelled scan leaked root lock");
+                return;
+            }
+            SyncResult result;
+            try
+            {
+                if (mode == "late-edit")
+                {
+                    var progress = new SyncProgress();
+                    SetObserver(progress, "BeforeObjectRead", (Action<long>)(_ => Write(First, "late")));
+                    result = (SyncResult)typeof(SyncEngine).GetMethod("ExecuteVerifiedRepair")!.Invoke(_engine,
+                        new object[] { report, paths, progress, CancellationToken.None })!;
+                }
+                else result = Repair(report, paths);
+            }
+            finally { Host(_server.Url); }
+            Check(result == SyncResult.Failed || result == SyncResult.Replan, "stale or forged repair succeeded: " + result);
+            Check(ReadIfPresent(First) == (mode == "bytes" || mode == "late-edit" ? "late" : "xyz") && ReadState() == before,
+                "rejected repair mutated files or durable state");
+        }
 
         public void PlanningScan(bool cancel)
         {
@@ -2054,6 +2277,162 @@ internal static class Program
                 && File.ReadAllText(epoch) == epochBefore && File.ReadAllText(RecoveryCopies().Single()) == "abc"
                 && !Directory.EnumerateFiles(_root, "*.convoy-old-*", SearchOption.AllDirectories).Any(), "failed admission mutated state/epoch/live files or removed recovery");
             _server.ExpectObjects(Sha("new bytes"));
+        }
+
+        // Detects a default-on or nonpersistent setting, and one-shot verification accidentally enabling startup scans.
+        public void VerificationSetting()
+        {
+            var path = Path.Combine(_root, "BepInEx/config/verification.cfg");
+            var file = new BepInEx.Configuration.ConfigFile(path, false);
+            var config = new ConvoyConfig(file);
+            var property = typeof(ConvoyConfig).GetProperty("VerifyInstalledFilesOnStartup");
+            Check(property != null, "startup verification setting is missing");
+            var entry = (BepInEx.Configuration.ConfigEntry<bool>)property!.GetValue(config)!;
+            Check(!entry.Value, "startup verification defaults on");
+            _server.Publish(Required());
+            Check(Run() == SyncResult.RestartRequired, "setting fixture install failed");
+            new SyncEngine(new ManualLogSource("verification setting"), config).VerifyInstalledFiles();
+            Check(!entry.Value, "one-shot verification changed startup preference");
+            entry.Value = true;
+            file.Save();
+            var reloaded = new ConvoyConfig(new BepInEx.Configuration.ConfigFile(path, false));
+            Check(((BepInEx.Configuration.ConfigEntry<bool>)property.GetValue(reloaded)!).Value, "startup preference did not persist");
+        }
+
+        // Detects startup preference rereads, concurrent/repeated scans, and scanning after a failed or restart-required update.
+        public void VerificationStartup(string mode)
+        {
+            _server.Publish(Required());
+            Check(Run() == SyncResult.RestartRequired, "startup fixture install failed");
+            _server.ClearRequests();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var type = typeof(ConvoyPlugin);
+            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+            var file = new BepInEx.Configuration.ConfigFile(Path.Combine(_root, "BepInEx/config/startup.cfg"), false);
+            var config = new ConvoyConfig(file);
+            var property = typeof(ConvoyConfig).GetProperty("VerifyInstalledFilesOnStartup");
+            Check(property != null, "startup verification setting is missing");
+            var entry = (BepInEx.Configuration.ConfigEntry<bool>)property!.GetValue(config)!;
+            entry.Value = mode != "default";
+            var panel = new ConvoyPanel(null!, () => { }, () => { }, () => { }, () => false, () => false);
+            panel.UpdateState(ConvoyState.Load());
+            type.GetField("_engine", flags)!.SetValue(plugin, _engine);
+            type.GetField("_config", flags)!.SetValue(plugin, config);
+            type.GetField("_panel", flags)!.SetValue(plugin, panel);
+            var begin = type.GetMethod("StartStartupSync", flags);
+            var next = type.GetMethod("TryStartStartupVerification", flags);
+            Check(begin != null && next != null, "startup verification sequencing missing");
+            using (var held = File.Open(Path.Combine(_root, First), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                begin!.Invoke(plugin, null);
+                var planning = (Thread)type.GetField("_planThread", flags)!.GetValue(plugin)!;
+                Check(planning.Join(8000), "startup planning did not finish");
+                var progress = (SyncProgress)type.GetField("_planProgress", flags)!.GetValue(plugin)!;
+                Check(progress.Result == SyncResult.UpToDate, "ordinary startup unexpectedly hashed locked files");
+                next!.Invoke(plugin, null);
+                Check(ReferenceEquals(planning, type.GetField("_planThread", flags)!.GetValue(plugin)), "verification overlapped startup planning");
+            }
+            entry.Value = !entry.Value;
+            var stateField = type.GetField("_state", flags)!;
+            var waiting = type.GetField("_planThread", flags)!.GetValue(plugin);
+            foreach (var phase in new[] { "AwaitingConfirmation", "Executing" })
+            {
+                stateField.SetValue(plugin, Enum.Parse(stateField.FieldType, phase));
+                next!.Invoke(plugin, null);
+                Check(ReferenceEquals(waiting, type.GetField("_planThread", flags)!.GetValue(plugin)), "verification overlapped update confirmation/execution");
+            }
+            if (mode == "cancel")
+            {
+                var cancelled = new SyncProgress();
+                cancelled.TryCancel();
+                cancelled.Complete(SyncResult.Cancelled);
+                type.GetField("_planProgress", flags)!.SetValue(plugin, cancelled);
+                stateField.SetValue(plugin, Enum.Parse(stateField.FieldType, "Planning"));
+                type.GetMethod("Update", flags)!.Invoke(plugin, null);
+                Check(stateField.GetValue(plugin)!.ToString() == "Retry", "cancelled planning was treated as a clean scan");
+            }
+            stateField.SetValue(plugin, Enum.Parse(stateField.FieldType, mode == "restart" ? "RestartRequired" : mode == "failure" || mode == "cancel" ? "Retry" : "Complete"));
+            var prior = type.GetField("_planThread", flags)!.GetValue(plugin);
+            next!.Invoke(plugin, null);
+            var started = type.GetField("_planThread", flags)!.GetValue(plugin);
+            Check(!ReferenceEquals(prior, started) == (mode == "enabled"), "wrong startup scan decision or toggle changed in-flight preference");
+            if (mode == "enabled")
+            {
+                Check(((Thread)started!).Join(8000), "opt-in scan did not finish");
+                var progress = (SyncProgress)type.GetField("_planProgress", flags)!.GetValue(plugin)!;
+                Check(progress.Result == SyncResult.UpToDate && type.GetField("_pendingVerification", flags)!.GetValue(plugin) != null,
+                    "opt-in startup did not produce verification report");
+                stateField.SetValue(plugin, Enum.Parse(stateField.FieldType, "Complete"));
+                next.Invoke(plugin, null);
+                Check(ReferenceEquals(started, type.GetField("_planThread", flags)!.GetValue(plugin)), "startup scan repeated");
+            }
+            if (mode == "restart" || mode == "failure" || mode == "cancel")
+            {
+                stateField.SetValue(plugin, Enum.Parse(stateField.FieldType, "Complete"));
+                next.Invoke(plugin, null);
+                Check(ReferenceEquals(started, type.GetField("_planThread", flags)!.GetValue(plugin)), "abandoned startup verification ran after failure/restart");
+            }
+            _server.ExpectObjects();
+        }
+
+        public void VerificationCancelledReport()
+        {
+            _server.Publish(Required());
+            Check(Run() == SyncResult.RestartRequired, "cancelled report fixture install failed");
+            var prior = Verify();
+            Write(First, "xyz");
+            var pending = Verify();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var type = typeof(ConvoyPlugin);
+            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+            var panel = new ConvoyPanel(null!, () => { }, () => { }, () => { }, () => false, () => false);
+            typeof(ConvoyPanel).GetMethod("UpdateVerification")!.Invoke(panel, new[] { prior });
+            type.GetField("_panel", flags)!.SetValue(plugin, panel);
+            type.GetField("_verificationReport", flags)!.SetValue(plugin, prior);
+            type.GetField("_pendingVerification", flags)!.SetValue(plugin, pending);
+            var progress = new SyncProgress();
+            Check(progress.TryCancel(), "late cancellation was not accepted");
+            progress.Complete(SyncResult.UpToDate);
+            type.GetField("_planProgress", flags)!.SetValue(plugin, progress);
+            var finish = type.GetMethod("FinishVerification", flags);
+            Check(finish != null, "verification completion handler missing");
+            finish!.Invoke(plugin, null);
+            Check(ReferenceEquals(prior, type.GetField("_verificationReport", flags)!.GetValue(plugin))
+                && ReferenceEquals(prior, typeof(ConvoyPanel).GetField("_verification", flags)!.GetValue(panel)),
+                "accepted cancellation replaced the last completed verification report");
+        }
+
+        public void VerificationDispatch()
+        {
+            _server.Publish(Required());
+            Check(Run() == SyncResult.RestartRequired, "verification dispatch install failed");
+            Write(First, "xyz");
+            _server.ClearRequests();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(ConvoyPlugin));
+            var type = typeof(ConvoyPlugin);
+            var panel = new ConvoyPanel(null!, () => { }, () => { }, () => { }, () => false, () => false);
+            panel.UpdateState(ConvoyState.Load());
+            var draft = (ConvoyState)typeof(ConvoyPanel).GetField("_state", flags)!.GetValue(panel)!;
+            draft.EnabledGroups.Add("pending");
+            typeof(ConvoyPanel).GetField("_stateDirty", flags)!.SetValue(panel, true);
+            type.GetField("_engine", flags)!.SetValue(plugin, _engine);
+            type.GetField("_panel", flags)!.SetValue(plugin, panel);
+            var before = ReadState();
+            var start = type.GetMethod("StartVerification", flags);
+            Check(start != null, "F10 verification dispatch missing");
+            start!.Invoke(plugin, null);
+            var thread = (Thread)type.GetField("_planThread", flags)!.GetValue(plugin)!;
+            Check(thread.Join(8000), "verification worker did not finish");
+            var progress = (SyncProgress)type.GetField("_planProgress", flags)!.GetValue(plugin)!;
+            Check(progress.Result == SyncResult.UpToDate, "verification dispatch failed");
+            type.GetMethod("Update", flags)!.Invoke(plugin, null);
+            Check(ReadState() == before && ReadIfPresent(First) == "xyz", "verification auto-repaired or flushed draft");
+            Check(type.GetField("_execThread", flags)!.GetValue(plugin) == null, "verification completion dispatched repair without confirmation");
+            Check(draft.EnabledGroups.Contains("pending"), "verification discarded selection draft");
+            typeof(ConvoyPanel).GetMethod("FlushAutomaticSelection", flags)!.Invoke(panel, new object[] { _engine });
+            Check(ReadState() == before, "verification did not defer automatic draft flush");
+            _server.ExpectObjects();
         }
 
         public void DirtyBundleDispatch()

@@ -10,12 +10,15 @@ namespace Convoy
         private readonly ConfigFile _config;
 
         public ConfigEntry<KeyboardShortcut>? PanelKeybind { get; private set; }
+        public ConfigEntry<bool> VerifyInstalledFilesOnStartup { get; }
 
         private readonly ConfigEntry<long> _spoolMaxBytes;
 
         public ConvoyConfig(ConfigFile config)
         {
             _config = config;
+            VerifyInstalledFilesOnStartup = config.Bind("Convoy", "Verify installed files on startup", false,
+                "Check tracked installed files at startup and offer confirmed repairs. Download integrity and file-replacement safety checks always remain enabled.");
             _spoolMaxBytes = config.Bind("Convoy", "Spool Max Bytes", TransferSpool.DefaultMaxBytes,
                 "Maximum bytes for the private transfer cache (rollback is budgeted separately).");
             PanelKeybind = _config.Bind("Convoy", "Panel Keybind",

@@ -66,7 +66,7 @@ namespace Convoy
             "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
         };
 
-        private static bool Owns(ModFileState file) => file.Owned ?? file.Path.StartsWith("BepInEx/", StringComparison.Ordinal);
+        internal static bool Owns(ModFileState file) => file.Owned ?? file.Path.StartsWith("BepInEx/", StringComparison.Ordinal);
         internal static bool Configuration(string path) => path.StartsWith("BepInEx/config/", StringComparison.Ordinal);
 
         internal SyncFiles(string root, IEnumerable<ModState> current) : this(root, current, default) { }
@@ -136,6 +136,15 @@ namespace Convoy
 
         internal void PreflightWithConsent(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
             IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, bool>? approved, bool repair)
+            => PreflightCore(incoming, retained, removed, approved, repair, null);
+
+        internal void PreflightVerifiedRepair(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
+            Func<DeliveryAsset, DeliveryAsset?, bool> approvedOwnedRepair)
+            => PreflightCore(incoming, retained, Array.Empty<ModFileState>(), null, true, approvedOwnedRepair);
+
+        private void PreflightCore(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
+            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, bool>? approved, bool repair,
+            Func<DeliveryAsset, DeliveryAsset?, bool>? approvedOwnedRepair)
         {
             Progress?.SetPhase("Checking installed files");
             Progress?.Expect(incoming.Count);
@@ -189,11 +198,15 @@ namespace Convoy
                 var matches = actual?.Same(pair.Value) == true;
                 var oldMatches = old != null && actual != null && StoredMatches(actual, old);
                 var preserveConfig = exists && Configuration(pair.Key);
+                var verifiedRepair = approvedOwnedRepair != null && owned && !Configuration(pair.Key)
+                    && approvedOwnedRepair(pair.Value, actual);
+                if (approvedOwnedRepair != null && !verifiedRepair)
+                    throw new IOException("Verified repair no longer matches owned file; scan again: " + pair.Key);
                 foreach (var file in kept[pair.Key])
                     if (file.Path != pair.Key || (!preserveConfig && (!StoredMatches(pair.Value, file)
-                        || (exists && !matches))))
+                        || (exists && !matches && !verifiedRepair))))
                         throw new InvalidOperationException("Incoming asset conflicts with a retained mod: " + pair.Key);
-                if (exists && !matches && !preserveConfig && (!owned || !oldMatches))
+                if (exists && !matches && !preserveConfig && !verifiedRepair && (!owned || !oldMatches))
                 {
                     if (kept.Contains(pair.Key) || approved?.Invoke(pair.Value, actual!) != true)
                         throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
@@ -202,7 +215,7 @@ namespace Convoy
                 if (repair && !exists && old != null && !owned && !Configuration(pair.Key))
                     throw new InvalidOperationException("Missing unowned file; restore it or use normal sync: " + pair.Key);
                 // Existing configurations are user-controlled, even if previously tracked.
-                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : owned && oldMatches);
+                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : owned && (oldMatches || verifiedRepair));
                 if (!preserveConfig)
                 {
                     _verified.Add(pair.Key);
@@ -432,7 +445,8 @@ namespace Convoy
                 foreach (var path in Mutations)
                 {
                     var target = Resolve(path);
-                    if (!File.Exists(target)) continue;
+                    // Observed absence is not authority to replace a file created after the fence.
+                    if (_observed[path] == null || !File.Exists(target)) continue;
                     var backup = path + ".convoy-old-" + Guid.NewGuid().ToString("N");
                     File.Move(target, ResolvePath(backup)); // Allows replacing loaded plugin DLLs on Windows.
                     backups.Add((path, backup));

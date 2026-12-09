@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Opt in to startup installed-file integrity scans using the persistent **Verify installed files on startup** setting in the F10 Status tab or BepInEx configuration. Defaults to off; normal update detection and mandatory download/mutation verification remain enabled.
+- Verify tracked installed files on demand from the Convoy F10 Status tab. Review missing or modified files and explicitly confirm repairs of eligible owned files; configuration and unowned files remain protected. Repair requires an unchanged installed/published revision and a fresh scan.
+
+### Fixed
+
+- Preserve files that appear at previously missing destinations after the final sync check instead of backing them up and overwriting them during apply.
+- Keep preserved or legacy configuration records from blocking verification repair of otherwise-current non-configuration files.
+
 ## [0.8.1] - 2026-11-27
 
 ### Changed
