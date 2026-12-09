@@ -174,11 +174,13 @@ namespace Convoy
             return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual.Xxh3_128, asset.Xxh3_128);
         }
 
-        private static bool ExactInventory(ModState installed, CatalogMod published)
+        private static bool ExactInventory(ModState installed, CatalogMod published, bool ignoreConfiguration = false)
         {
             if (installed.Version != published.Version || installed.Manifest != Identity(published)) return false;
-            var files = installed.Files.ToLookup(f => f.Path, StringComparer.Ordinal);
-            return installed.Files.Count == published.Assets.Count() && published.Assets.All(asset =>
+            var records = installed.Files.Where(f => !ignoreConfiguration || !SyncFiles.Configuration(f.Path)).ToArray();
+            var assets = published.Assets.Where(a => !ignoreConfiguration || !SyncFiles.Configuration(a.Path)).ToArray();
+            var files = records.ToLookup(f => f.Path, StringComparer.Ordinal);
+            return records.Length == assets.Length && assets.All(asset =>
             {
                 var records = files[asset.Path];
                 if (records.Count() != 1) return false;
@@ -333,6 +335,106 @@ namespace Convoy
 
         internal SyncResult ExecuteFreshRepair(bool bundlesOnly, SyncProgress progress) =>
             ExecuteRedownload(FetchCatalogForRepair(progress), bundlesOnly, progress);
+
+        public InstalledFileVerification VerifyInstalledFiles(SyncProgress? progress = null, CancellationToken cancel = default)
+        {
+            using var linked = LinkCancellation(progress, cancel);
+            cancel = linked?.Token ?? progress?.Token ?? cancel;
+            var origin = ConfiguredOrigin();
+            var catalog = _delivery.Fetch(origin, progress, cancel);
+            using var spool = TransferSpool.Acquire(_gameRoot, origin, _config.SpoolMaxBytes);
+            var captured = new SyncPlan.ExecutionInput(catalog, origin, LoadState(), spool.Epoch());
+            var report = VerifyInstalledLocked(captured, progress, cancel);
+            RequireCurrent(origin, catalog, progress, cancel);
+            return report;
+        }
+
+        private InstalledFileVerification VerifyInstalledLocked(SyncPlan.ExecutionInput captured, SyncProgress? progress, CancellationToken cancel)
+        {
+            var state = captured.Snapshot.Parse();
+            CheckStateOrigin(state, captured.Origin);
+            var files = new SyncFiles(_gameRoot, Array.Empty<ModState>(), cancel) { Progress = progress };
+            RequireStateAndOrigin(files, captured.Snapshot, captured.Origin);
+            var published = captured.Catalog.Groups.SelectMany(g => g.Mods).ToDictionary(m => m.Id);
+            var changed = new HashSet<long>(state.Mods.Where(m => !published.TryGetValue(m.Id, out var mod)
+                || !ExactInventory(m, mod, ignoreConfiguration: true)).Select(m => m.Id));
+            var excluded = new HashSet<string>(captured.Catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+            var assets = Assets(published.Values.SelectMany(m => m.Assets));
+            var records = state.Mods.SelectMany(m => m.Files.Select(f => (Mod: m, File: f))).ToArray();
+            using (files.IndexPaths())
+                foreach (var record in records)
+                {
+                    if (SyncFiles.Private(record.File.Path)) throw new IOException("Private path in Convoy install record: " + record.File.Path);
+                    files.Resolve(record.File.Path);
+                }
+            var groups = records.Where(r => !SyncFiles.Configuration(r.File.Path) && !excluded.Contains(r.File.Path))
+                .GroupBy(r => r.File.Path, StringComparer.Ordinal).ToArray();
+            progress?.SetPhase("Verifying installed files");
+            files.ObserveAll(groups.Select(g => g.Key));
+            var issues = new List<InstalledFileIssue>();
+            foreach (var group in groups)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var actual = files.Observe(group.Key);
+                var valid = group.All(r => r.File.Sha256 == null && DeliveryManifest.Hex(r.File.Hash, 32) && r.File.Length.HasValue);
+                var matches = valid && actual != null && group.All(r => r.File.Hash == actual.Xxh3_128 && r.File.Length == actual.Length);
+                if (matches) continue;
+                string? blocked = !valid ? "Legacy or incomplete checksum; run normal sync first"
+                    : group.Any(r => !SyncFiles.Owns(r.File)) ? "Unowned file; restore it manually"
+                    : group.Any(r => changed.Contains(r.Mod.Id)) ? "Revision changed; use Sync Now"
+                    : null;
+                assets.TryGetValue(group.Key, out var expected);
+                if (blocked == null && (expected == null || group.Any(r => r.File.Hash != expected.Xxh3_128 || r.File.Length != expected.Length)))
+                    blocked = "Conflicting installed records; resolve ownership before repair";
+                issues.Add(new InstalledFileIssue(group.Key, group.Select(r => r.Mod.Id), !valid ? InstalledFileIssueKind.Unverifiable
+                    : actual == null ? InstalledFileIssueKind.Missing : InstalledFileIssueKind.Mismatched, blocked, expected, actual));
+            }
+            RequireStateAndOrigin(files, captured.Snapshot, captured.Origin);
+            cancel.ThrowIfCancellationRequested();
+            return new InstalledFileVerification(captured, issues, changed);
+        }
+
+        public SyncResult ExecuteVerifiedRepair(InstalledFileVerification verification, IReadOnlyList<string> confirmedPaths,
+            SyncProgress? progress = null, CancellationToken cancel = default)
+        {
+            using var linked = LinkCancellation(progress, cancel);
+            cancel = linked?.Token ?? progress?.Token ?? cancel;
+            try
+            {
+                var captured = verification.Captured;
+                using var spool = TransferSpool.Acquire(_gameRoot, captured.Origin, _config.SpoolMaxBytes);
+                if (captured.Epoch != spool.Epoch()) throw new IOException("Game root changed; verify again before repairing");
+                RequireCurrent(captured.Origin, captured.Catalog, progress, cancel);
+                var selected = confirmedPaths.ToArray();
+                if (selected.Length == 0 || selected.Distinct(StringComparer.Ordinal).Count() != selected.Length)
+                    throw new IOException("Invalid verified repair selection");
+                var grants = verification.Issues.ToDictionary(i => i.Path, StringComparer.Ordinal);
+                var fresh = VerifyInstalledLocked(captured, progress, cancel).Issues.ToDictionary(i => i.Path, StringComparer.Ordinal);
+                var incoming = new Dictionary<string, DeliveryAsset>(StringComparer.Ordinal);
+                foreach (var path in selected)
+                {
+                    if (!grants.TryGetValue(path, out var grant) || !grant.CanRepair || grant.Expected == null
+                        || !fresh.TryGetValue(path, out var issue) || !issue.CanRepair || issue.Expected == null
+                        || !issue.Expected.Same(grant.Expected) || !SameObservation(issue.Observed, grant.Observed))
+                        throw new IOException("Repair finding changed or is protected; verify again: " + path);
+                    incoming.Add(path, issue.Expected);
+                }
+                var state = captured.Snapshot.Parse();
+                var files = Guard(captured.Catalog, state, captured.Origin, cancel);
+                files.Progress = progress;
+                files.Cancel = cancel;
+                files.PreflightVerifiedRepair(incoming, state.Mods.SelectMany(m => m.Files),
+                    (asset, actual) => SameObservation(actual, grants[asset.Path].Observed));
+                var result = Apply(spool, captured.Origin, captured.Catalog, files, incoming, captured.Snapshot,
+                    () => { }, progress, cancel);
+                SendReport(result == SyncResult.UpToDate ? "up_to_date" : "updated", state.Mods, null);
+                return result;
+            }
+            catch (Exception ex) { return Failed(ex, progress); }
+        }
+
+        private static bool SameObservation(DeliveryAsset? left, DeliveryAsset? right)
+            => left == null ? right == null : right != null && left.Same(right);
 
         internal DeliveryManifest FetchCatalogForRepair(SyncProgress? progress) => _delivery.Fetch(ConfiguredOrigin(), progress, progress?.Token ?? default);
 

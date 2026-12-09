@@ -16,6 +16,12 @@ namespace Convoy
         private readonly Action _onRedownloadAllMods;
         private readonly Func<bool> _isSyncInProgress;
         private readonly Func<bool> _isInRaid;
+        private readonly Action? _onVerificationRequested;
+        private readonly Action<IReadOnlyList<string>>? _onVerifiedRepair;
+        private readonly ConfigEntry<bool>? _startupVerification;
+        private InstalledFileVerification? _verification;
+        private readonly HashSet<string> _repairSelected = new HashSet<string>(StringComparer.Ordinal);
+        private bool _confirmVerificationRepair;
 
         private bool _open;
         private Tab _activeTab = Tab.Status;
@@ -71,7 +77,10 @@ namespace Convoy
             Action onRedownloadBundles,
             Action onRedownloadAllMods,
             Func<bool> isSyncInProgress,
-            Func<bool> isInRaid)
+            Func<bool> isInRaid,
+            Action? onVerificationRequested = null,
+            Action<IReadOnlyList<string>>? onVerifiedRepair = null,
+            ConfigEntry<bool>? startupVerification = null)
         {
             _keybind = keybind;
             _onSyncRequested = onSyncRequested;
@@ -79,6 +88,9 @@ namespace Convoy
             _onRedownloadAllMods = onRedownloadAllMods;
             _isSyncInProgress = isSyncInProgress;
             _isInRaid = isInRaid;
+            _onVerificationRequested = onVerificationRequested;
+            _onVerifiedRepair = onVerifiedRepair;
+            _startupVerification = startupVerification;
         }
 
         public void UpdateState(ConvoyState state) => RefreshState(state, preserveDraft: false);
@@ -116,6 +128,14 @@ namespace Convoy
         public void UpdateCatalog(DeliveryManifest? catalog) => _catalog = catalog;
 
         public void Close() => _open = false;
+        internal void OpenStatus() { _activeTab = Tab.Status; _open = true; }
+
+        public void UpdateVerification(InstalledFileVerification? verification)
+        {
+            _verification = verification;
+            _repairSelected.Clear();
+            _confirmVerificationRepair = false;
+        }
 
         public void HandleKeybind()
         {
@@ -264,7 +284,7 @@ namespace Convoy
             y += TabHeight + 8f;
 
             float contentTop = y;
-            float buttonAreaHeight = 108f;
+            float buttonAreaHeight = _activeTab == Tab.Status ? 172f : 108f;
             float contentHeight = panelY + panelHeight - contentTop - Padding - buttonAreaHeight;
 
             switch (_activeTab)
@@ -329,7 +349,10 @@ namespace Convoy
 
             // Mod listing
             float modListHeight = CalculateModListHeight();
-            float totalContent = headerHeight + modListHeight;
+            float verificationHeight = _verification == null ? 0f
+                : (3 + _verification.Issues.Count * 2 + (_verification.RevisionChangedModIds.Count > 0 ? 1 : 0)
+                    + (_confirmVerificationRepair ? 2 : 0)) * LineHeight;
+            float totalContent = headerHeight + modListHeight + verificationHeight;
 
             var scrollRect = new Rect(panelX + Padding, top, innerWidth, height);
             var contentRect = new Rect(0, 0, innerWidth - 20f, totalContent);
@@ -344,10 +367,60 @@ namespace Convoy
             }
             y += 8f;
 
+            y = DrawVerification(y, innerWidth - 20f);
+
             // Installed mods grouped
             DrawModList(y, innerWidth - 20f, readOnly: true);
 
             GUI.EndScrollView();
+        }
+
+        private float DrawVerification(float y, float width)
+        {
+            if (_verification == null) return y;
+            var editable = !_isInRaid() && !_isSyncInProgress();
+            GUI.Label(new Rect(0, y, width, LineHeight), _verification.Issues.Count == 0
+                ? "Last verification: tracked files match installed revision"
+                : $"Last verification: {_verification.Issues.Count} file issue(s)", _headerStyle!);
+            y += LineHeight;
+            if (_verification.RevisionChangedModIds.Count > 0)
+            {
+                GUI.Label(new Rect(0, y, width, LineHeight), "Published revisions changed — use Sync Now", _yellowValueStyle!);
+                y += LineHeight;
+            }
+            foreach (var issue in _verification.Issues)
+            {
+                var selected = _repairSelected.Contains(issue.Path);
+                if (editable && issue.CanRepair && !_confirmVerificationRepair)
+                {
+                    if (GUI.Toggle(new Rect(0, y, width, LineHeight), selected, issue.Path)) _repairSelected.Add(issue.Path);
+                    else _repairSelected.Remove(issue.Path);
+                }
+                else GUI.Label(new Rect(0, y, width, LineHeight), (selected ? "[x] " : "") + issue.Path, _infoValueStyle!);
+                y += LineHeight;
+                GUI.Label(new Rect(0, y, width, LineHeight), issue.Kind + " — " + (issue.BlockReason ?? "Owned file; repair available"), _infoStyle!);
+                y += LineHeight;
+            }
+            if (editable && _repairSelected.Count > 0)
+            {
+                if (!_confirmVerificationRepair)
+                {
+                    if (GUI.Button(new Rect(0, y, width, LineHeight), "Repair selected files…")) _confirmVerificationRepair = true;
+                }
+                else
+                {
+                    GUI.Label(new Rect(0, y, width, LineHeight), "Replace selected owned files with catalog bytes?", _yellowValueStyle!);
+                    y += LineHeight;
+                    if (GUI.Button(new Rect(0, y, width / 2, LineHeight), "Confirm repair"))
+                    {
+                        _confirmVerificationRepair = false;
+                        _onVerifiedRepair?.Invoke(_repairSelected.ToArray());
+                    }
+                    if (GUI.Button(new Rect(width / 2, y, width / 2, LineHeight), "Cancel")) _confirmVerificationRepair = false;
+                }
+                y += LineHeight;
+            }
+            return y + LineHeight;
         }
 
         private void DrawModsTab(float panelX, float top, float height)
@@ -554,6 +627,17 @@ namespace Convoy
 
             if (GUI.Button(new Rect(buttonX, y, buttonWidth, 28f), "Redownload All Mods"))
                 _onRedownloadAllMods();
+            y += 32f;
+            if (_activeTab == Tab.Status)
+            {
+                if (_startupVerification != null)
+                    _startupVerification.Value = GUI.Toggle(new Rect(panelX + Padding, y, PanelWidth - Padding * 2, 28f),
+                        _startupVerification.Value, "Verify installed files on startup");
+                y += 32f;
+                if (_onVerificationRequested != null
+                    && GUI.Button(new Rect(panelX + Padding, y, PanelWidth - Padding * 2, 28f), "Verify installed files now"))
+                    _onVerificationRequested();
+            }
         }
 
         private float CalculateModListHeight()

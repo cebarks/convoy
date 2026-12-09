@@ -14,7 +14,17 @@ Startup uses revision and file-presence checks, not a full rehash of an unchange
 When content checks are needed, they use up to the logical processor count reported by .NET minus two readers, with a minimum of one. Up to sixteen distinct objects can download concurrently; Convoy still verifies them before making any live file changes.
 When the filesystem supports protected preparation, verification also writes the future install files, and Apply moves those exact files into place without copying or rehashing them.
 
-Optional mod groups are toggled via BepInEx Configuration Manager (F12 in-game).
+Optional mod groups are managed in the Convoy F10 menu.
+
+### Installed-file verification
+
+Installed-file integrity verification at startup is **off by default**. Enable **F10 → Status → Verify installed files on startup** to opt in; the same setting is persisted in the `[Convoy]` section of the BepInEx plugin configuration as `Verify installed files on startup`. It takes effect on the next game startup, after normal update planning/confirmation. Normal version, manifest and missing-file update detection still runs with this setting off. A required restart, failed sync or cancelled sync defers verification until a future startup or a manual scan.
+
+Open **F10 → Status → Verify installed files now** for a one-off check that does not change the startup setting. The scan is cancellable and does not download or replace files, save pending mod-selection edits, or accept current bytes as a new baseline. Results describe the installed revision; when the published revision has changed, use **Sync Now** for the ordinary update confirmation.
+
+Select repairable findings, choose **Repair selected files…**, and confirm to replace those files with the matching catalog bytes. Repair is limited to owned files with complete checksum evidence and an exact installed/published non-configuration inventory. Preserved configuration history does not block unrelated DLL repairs. Configuration files and catalog exclusions are skipped; unowned or unverifiable findings cannot be forcibly repaired. Changed selected-file bytes, install state, server, publication or root epoch invalidate repair approval and require another scan. Changes to unselected files do not block or modify the selected repair. Plugin/managed assembly repairs require a restart; bundle-only repairs do not.
+
+Downloaded objects and file-replacement/deletion safeguards are always verified, independently of an installed-file scan.
 
 ## Supported files and ownership
 
