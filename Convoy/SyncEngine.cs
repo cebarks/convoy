@@ -52,6 +52,13 @@ namespace Convoy
             (Origin, Generation, ModId, Path, PriorXxh3_128, NextXxh3_128);
     }
 
+    public sealed class PlannedConfig
+    {
+        public string Path = "";
+        public string Policy = "";
+        public string Action = "";
+    }
+
     public class SyncPlan
     {
         public DeliveryManifest Catalog = null!;
@@ -92,6 +99,7 @@ namespace Convoy
         public List<PlannedMod> Updates = new List<PlannedMod>();
         public IReadOnlyList<ReplacementConsent> Replacements { get; internal set; } = Array.Empty<ReplacementConsent>();
         public List<PlannedMod> Removals = new List<PlannedMod>();
+        public List<PlannedConfig> ConfigActions = new List<PlannedConfig>();
     }
 
     public enum SyncResult { UpToDate, Applied, RestartRequired, Failed, Cancelled, Replan }
@@ -135,7 +143,8 @@ namespace Convoy
             var files = new SyncFiles(_gameRoot, state.Mods, cancel);
             GuardStateTarget(files);
             using var scan = files.IndexPaths();
-            var paths = catalog.Groups.SelectMany(g => g.Mods).SelectMany(m => m.Assets).Select(a => a.Path).Distinct().ToArray();
+            var paths = catalog.Groups.SelectMany(g => g.Mods).SelectMany(m => m.Assets).Select(a => a.Path)
+                .Concat(catalog.Configs.Select(c => c.Path)).Distinct().ToArray();
             progress?.SetPhase("Checking installed files");
             progress?.Expect(paths.Length);
             foreach (var path in paths)
@@ -181,6 +190,48 @@ namespace Convoy
             if (!files.RequiresReplacement(asset, actual)) return null;
             return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual!.Xxh3_128, asset.Xxh3_128);
         }
+
+        internal enum ConfigAction { None, Install, Overwrite, Preserve, Remove }
+
+        internal sealed class ConfigDecision
+        {
+            public CatalogConfig Config = null!;
+            public ConfigAction Action;
+            public bool Included;          // participates in this sync's incoming set
+            public bool Authoritative;     // silent write allowed (skips the preserve-config gate)
+            public ModFileState? Prior;
+        }
+
+        // Tier semantics: enforced = server guarantee (silent overwrite, no consent, no opt-out);
+        // optional = install if missing, follow the server while the client has not edited the file,
+        // hands off once the client edits it, removable via F12 opt-out.
+        private ConfigDecision DecideConfig(ConvoyState state, SyncFiles files, CatalogConfig config, ISet<string> excluded)
+        {
+            var decision = new ConfigDecision
+            {
+                Config = config,
+                Prior = state.Configs.FirstOrDefault(c => string.Equals(c.Path, config.Path, StringComparison.OrdinalIgnoreCase))
+            };
+            if (excluded.Contains(config.Path)) return decision;
+            if (config.Policy == "optional" && _config.IsConfigOptedOut(config.Path))
+            {
+                decision.Action = decision.Prior is { } prior && SyncFiles.Owns(prior) && files.Observe(config.Path) != null
+                    ? ConfigAction.Remove : ConfigAction.None;
+                return decision;
+            }
+            decision.Included = true;
+            var actual = files.Observe(config.Path);
+            if (actual == null) { decision.Action = ConfigAction.Install; decision.Authoritative = true; }
+            else if (actual.Same(config.Asset)) decision.Action = ConfigAction.None;
+            else if (config.Policy == "enforced") { decision.Action = ConfigAction.Overwrite; decision.Authoritative = true; }
+            else if (decision.Prior is { } owned && SyncFiles.Owns(owned) && SyncFiles.StoredByUs(actual, owned))
+            { decision.Action = ConfigAction.Overwrite; decision.Authoritative = true; } // unedited: still ours, follow server
+            else decision.Action = ConfigAction.Preserve; // client-edited optional config: hands off
+            return decision;
+        }
+
+        private static List<ModFileState> NextConfigRecords(SyncFiles transaction, IEnumerable<ConfigDecision> decisions) =>
+            decisions.Where(d => d.Included).Select(d => transaction.Record(d.Config.Asset)).ToList();
 
         private static bool ExactInventory(ModState installed, CatalogMod published, ISet<string> excluded, bool ignoreConfiguration = false)
         {
@@ -247,6 +298,11 @@ namespace Convoy
                         if (replacement != null) replacements.Add(replacement);
                     }
                 }
+            var configDecisions = catalog.Configs.Select(c => DecideConfig(state, files, c, excluded)).ToList();
+            plan.ConfigActions = configDecisions
+                .Where(d => d.Action == ConfigAction.Install || d.Action == ConfigAction.Overwrite || d.Action == ConfigAction.Remove)
+                .Select(d => new PlannedConfig { Path = d.Config.Path, Policy = d.Config.Policy, Action = d.Action.ToString() })
+                .ToList();
             plan.Captured!.SealOffers(replacements);
             plan.Replacements = replacements.AsReadOnly();
             foreach (var mod in current.Values.Where(m => !plan.WantedMods.ContainsKey(m.Id)))
@@ -260,7 +316,7 @@ namespace Convoy
             var groupsChanged = !state.OptionalGroups.Select(g => (g.Slug, g.Name, g.Description))
                 .SequenceEqual(groups.Select(g => (g.Slug, g.Name, g.Description)));
             state.OptionalGroups = groups;
-            if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count == 0)
+            if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count + plan.ConfigActions.Count == 0)
             {
                 var skipsChanged = state.SkippedMods.RemoveWhere(id => !inventory.ContainsKey(id)) != 0;
                 var orphansChanged = PruneExcludedOrphans(state.Mods,
@@ -537,6 +593,13 @@ namespace Convoy
             var retained = state.Mods.Where(m => !confirmed.Contains(m.Id) && !removed.Contains(m.Id)).ToList();
             var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
             var incoming = Assets(accepted.SelectMany(m => m.Assets).Where(a => !excluded.Contains(a.Path)));
+            var configDecisions = catalog.Configs.Select(c => DecideConfig(state, transaction, c, excluded)).ToList();
+            transaction.TrackConfigs(state.Configs);
+            transaction.CatalogConfigPaths.UnionWith(catalog.Configs.Select(c => c.Path));
+            transaction.Authoritative.UnionWith(configDecisions.Where(d => d.Authoritative).Select(d => d.Config.Path));
+            foreach (var decision in configDecisions.Where(d => d.Included))
+                incoming[decision.Config.Path] = decision.Config.Asset;
+            var retiredConfigs = configDecisions.Where(d => d.Action == ConfigAction.Remove).Select(d => d.Prior!).ToList();
             var identities = accepted.ToDictionary(m => m.Id, m => Identity(m, excluded));
             var contributors = accepted.SelectMany(m => m.Assets.Where(a => !excluded.Contains(a.Path)).Select(a => (a.Path, Mod: m)))
                 .ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
@@ -561,6 +624,7 @@ namespace Convoy
             transaction.PreflightWithConsent(incoming, retained.SelectMany(m => m.Files), state.Mods
                 .Where(m => confirmed.Contains(m.Id) || removed.Contains(m.Id)).SelectMany(m => m.Files).Where(f => !excluded.Contains(f.Path)), Approved, repair);
             if (grants.Count != 0) throw new IOException("Replacement consent no longer matches the accepted update and installed original; replan");
+            foreach (var record in retiredConfigs) transaction.RetireConfig(record);
             var updatedMods = accepted.ToDictionary(m => m.Id, m =>
             {
                 installed.TryGetValue(m.Id, out var prior);
@@ -593,7 +657,8 @@ namespace Convoy
                 skipped.IntersectWith(published.Keys);
             }
             var updated = new ConvoyState { ServerUrl = repair ? state.ServerUrl : OriginName(origin), Mods = next,
-                EnabledGroups = state.EnabledGroups, OptionalGroups = repair ? state.OptionalGroups : _config.RegisterOptionalGroups(catalog.Groups.ToList()), SkippedMods = skipped };
+                EnabledGroups = state.EnabledGroups, OptionalGroups = repair ? state.OptionalGroups : _config.RegisterOptionalGroups(catalog.Groups.ToList()), SkippedMods = skipped,
+                Configs = NextConfigRecords(transaction, configDecisions) };
             var changedState = JsonConvert.SerializeObject(state) != JsonConvert.SerializeObject(updated);
             var result = Apply(spool, origin, catalog, transaction, incoming, snapshot, () =>
             {

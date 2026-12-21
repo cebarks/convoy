@@ -117,7 +117,7 @@ namespace Convoy
                 _state = PluginState.Retry;
             }
             else if (plan == null ||
-                     (plan.Installs.Count == 0 && plan.Updates.Count == 0 && plan.Removals.Count == 0))
+                     (plan.Installs.Count == 0 && plan.Updates.Count == 0 && plan.Removals.Count == 0 && plan.ConfigActions.Count == 0))
             {
                 var outcome = new SyncOutcome { Result = SyncResult.UpToDate };
                 if (plan != null)
@@ -131,6 +131,14 @@ namespace Convoy
                 _panel?.UpdateState(ConvoyState.Load());
                 ShowStatus("Convoy: mods up to date", Color.green, 5f);
                 _state = PluginState.Complete;
+                if (plan != null && plan.ConfigActions.Count > 0)
+                {
+                    // Server-authoritative config changes apply silently: no confirmation modal,
+                    // empty confirmed mod set so every mod record is retained untouched.
+                    _plan = plan;
+                    _panel?.UpdateCatalog(plan.Catalog);
+                    StartExecution(new List<long>(), new HashSet<long>(plan.State.SkippedMods), Array.Empty<ReplacementConsent>());
+                }
             }
             else
             {

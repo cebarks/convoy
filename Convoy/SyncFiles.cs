@@ -27,6 +27,33 @@ namespace Convoy
         private readonly List<string> _deletes = new List<string>();
         private DirectoryCaseIndex? _directoryIndex;
 
+        /// <summary>Server-enforced config paths: skip the preserve-config gate (silent overwrite).</summary>
+        internal HashSet<string> Authoritative { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>All catalog-declared config paths (enforced or optional).</summary>
+        internal HashSet<string> CatalogConfigPaths { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal void TrackConfigs(IEnumerable<ModFileState> configs)
+        {
+            foreach (var file in configs)
+            {
+                if (Private(file.Path)) throw new InvalidOperationException("Private path in Convoy config record: " + file.Path);
+                Resolve(file.Path);
+                if (_old.TryGetValue(file.Path, out var prior))
+                {
+                    if (prior.Path != file.Path || prior.Hash != file.Hash || Owns(prior) != Owns(file))
+                        throw new InvalidOperationException("Conflicting config ownership: " + file.Path);
+                }
+                else _old.Add(file.Path, file);
+            }
+        }
+
+        // Opt-out removal: only a file still matching what Convoy wrote may be deleted.
+        internal void RetireConfig(ModFileState record)
+        {
+            if (!Owns(record)) return;
+            if (Observe(record.Path) is DeliveryAsset actual && StoredMatches(actual, record)) _deletes.Add(record.Path);
+        }
+
         private sealed class PathScan : IDisposable
         {
             private readonly SyncFiles _files;
@@ -206,7 +233,7 @@ namespace Convoy
                 var exists = actual != null;
                 var matches = actual?.Same(pair.Value) == true;
                 var oldMatches = old != null && actual != null && StoredMatches(actual, old);
-                var preserveConfig = exists && Configuration(pair.Key);
+                var preserveConfig = exists && Configuration(pair.Key) && !Authoritative.Contains(pair.Key);
                 var verifiedRepair = approvedOwnedRepair != null && owned && !Configuration(pair.Key)
                     && approvedOwnedRepair(pair.Value, actual);
                 if (approvedOwnedRepair != null && !verifiedRepair)
@@ -228,10 +255,15 @@ namespace Convoy
                     _approvedReplacements.Add(pair.Key);
                     replaced = true;
                 }
+                else if (exists && !matches && Configuration(pair.Key) && Authoritative.Contains(pair.Key))
+                    replaced = true; // server-authoritative silent overwrite: no consent gate by design
                 if (repair && !exists && old != null && !owned && !Configuration(pair.Key))
                     throw new InvalidOperationException("Missing unowned file; restore it or use normal sync: " + pair.Key);
-                // Existing configurations are user-controlled, even if previously tracked.
-                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : replaced || owned && (oldMatches || verifiedRepair));
+                // Existing configurations are user-controlled, even if previously tracked —
+                // except catalog-declared ones the server enforces or Convoy just wrote.
+                _ownership[pair.Key] = (!Configuration(pair.Key)
+                        || (CatalogConfigPaths.Contains(pair.Key) && (Authoritative.Contains(pair.Key) || !exists)))
+                    && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : replaced || owned && (oldMatches || verifiedRepair));
                 if (!preserveConfig)
                 {
                     _verified.Add(pair.Key);
@@ -273,6 +305,9 @@ namespace Convoy
         private static bool StoredMatches(DeliveryAsset actual, ModFileState file) => file.Sha256 == null
             && DeliveryManifest.Hex(file.Hash, 32) && actual.Xxh3_128 == file.Hash
             && (!file.Length.HasValue || actual.Length == file.Length.Value);
+
+        // Public face of StoredMatches for config planning: "the file still holds exactly what we wrote".
+        internal static bool StoredByUs(DeliveryAsset actual, ModFileState file) => StoredMatches(actual, file);
 
         internal DeliveryAsset? Observe(string path)
         {

@@ -49,6 +49,16 @@ namespace Convoy
         { Slug = slug; Name = name; Tier = tier; Mods = mods; }
     }
 
+    public sealed class CatalogConfig
+    {
+        public string Path { get; }
+        public string Policy { get; }
+        internal DeliveryAsset Asset { get; }
+
+        internal CatalogConfig(DeliveryAsset asset, string policy)
+        { Path = asset.Path; Policy = policy; Asset = asset; }
+    }
+
     public sealed class DeliveryManifest
     {
         public string Generation { get; }
@@ -56,13 +66,15 @@ namespace Convoy
         public string QuartermasterVersion { get; }
         public IReadOnlyList<CatalogGroup> Groups { get; }
         public IReadOnlyList<string> Exclusions { get; }
+        /// <summary>Server-authoritative configs; absent in the catalog decodes as empty.</summary>
+        public IReadOnlyList<CatalogConfig> Configs { get; }
         internal Uri Origin { get; }
 
         private DeliveryManifest(Uri origin, string generation, string sptVersion, string quartermasterVersion,
-            IReadOnlyList<CatalogGroup> groups, IReadOnlyList<string> exclusions)
+            IReadOnlyList<CatalogGroup> groups, IReadOnlyList<string> exclusions, IReadOnlyList<CatalogConfig> configs)
         {
             Origin = origin; Generation = generation; SptVersion = sptVersion; QuartermasterVersion = quartermasterVersion;
-            Groups = groups; Exclusions = exclusions;
+            Groups = groups; Exclusions = exclusions; Configs = configs;
         }
 
         internal static bool Hex(string value, int length) => value.Length == length && value.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
@@ -210,8 +222,29 @@ namespace Convoy
                     ArrayField(token, "mods").Select(Mod).ToList().AsReadOnly());
             }
 
+            var configPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            CatalogConfig Config(JToken token)
+            {
+                var path = Text(Field(token, "path"));
+                var parts = path.Split('/');
+                var policy = Text(Field(token, "policy"));
+                if (parts.Length != 3 || !parts[0].Equals("BepInEx", StringComparison.OrdinalIgnoreCase)
+                    || !parts[1].Equals("config", StringComparison.OrdinalIgnoreCase)
+                    || parts[2].Length <= 4 || !parts[2].EndsWith(".cfg", StringComparison.OrdinalIgnoreCase)
+                    || policy != "enforced" && policy != "optional"
+                    || assets.ContainsKey(path) || !configPaths.Add(path)) throw Invalid(path);
+                // Full registration through Asset(): digest identity and collision maps
+                // shared with mod assets, so a config cannot shadow or alias a mod file.
+                return new CatalogConfig(Asset(token, new HashSet<string>(StringComparer.OrdinalIgnoreCase), false), policy);
+            }
+
+            var groups = ArrayField(root, "groups").Select(Group).ToList().AsReadOnly();
+            // Absent configs key decodes empty: catalogs predate the artifact class.
+            var configs = root["configs"] is JArray configArray
+                ? configArray.Select(Config).ToList().AsReadOnly()
+                : (IReadOnlyList<CatalogConfig>)Array.Empty<CatalogConfig>();
             return new DeliveryManifest(origin, generation, Text(Field(root, "spt_version")), Text(Field(root, "quartermaster_version")),
-                ArrayField(root, "groups").Select(Group).ToList().AsReadOnly(), ArrayField(root, "exclusions").Select(Text).ToList().AsReadOnly());
+                groups, ArrayField(root, "exclusions").Select(Text).ToList().AsReadOnly(), configs);
         }
     }
 }
