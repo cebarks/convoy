@@ -87,6 +87,10 @@ namespace Convoy
         [JsonProperty("enabled_groups")]
         public HashSet<string> EnabledGroups { get; set; } = new HashSet<string>();
 
+        /// <summary>Ownership records for server-authoritative configs (path, hash, owned).</summary>
+        [JsonProperty("configs")]
+        public List<ModFileState> Configs { get; set; } = new List<ModFileState>();
+
         internal static string FilePath =>
             System.IO.Path.Combine(Paths.ConfigPath, "Convoy", "state.json");
 

@@ -38,5 +38,14 @@ namespace Convoy
             }
             return cached;
         }
+
+        /// <summary>
+        /// Per-path F12 opt-out for optional-tier server configs. Enforced paths never
+        /// consult this: the enforced tier is a guarantee, not a suggestion.
+        /// </summary>
+        public bool IsConfigOptedOut(string path) =>
+            _config.Bind("Configs", path + " Sync", true,
+                "Install and update this server-provided config. Unticking removes the Convoy copy " +
+                "and stops syncing; files you edited yourself are never silently touched.").Value == false;
     }
 }
