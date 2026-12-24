@@ -2,6 +2,9 @@ using System.Collections.Generic;
 using System.Linq;
 using BepInEx.Configuration;
 using UnityEngine;
+#if NET10_0_OR_GREATER
+using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
+#endif
 
 namespace Convoy
 {

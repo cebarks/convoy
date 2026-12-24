@@ -2,20 +2,41 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
-using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Logging;
 using UnityEngine;
 
 namespace Convoy
 {
-    [BepInPlugin("io.cebarks.convoy", "Convoy", VersionInfo.Version)]
-    public class ConvoyPlugin : BaseUnityPlugin
+    /// <summary>
+    /// All plugin logic, platform-neutral. The BepInEx entry points live in ConvoyShell.cs:
+    /// SPT 3.x drives this through BaseUnityPlugin's Awake/Update/OnGUI; SPT5 attaches it to
+    /// an injected MonoBehaviour component from a BasePlugin.
+    /// </summary>
+    internal sealed class ConvoyLogic
     {
         private enum PluginState { Idle, Planning, AwaitingConfirmation, Executing, RestartRequired, Complete, Retry }
 
+        private readonly ConfigFile _configFile;
         private ConvoyConfig? _config;
         private SyncEngine? _engine;
         private ConvoyPanel? _panel;
         private PluginState _state = PluginState.Idle;
+
+        public ConvoyLogic(ConfigFile configFile)
+        {
+            _configFile = configFile;
+        }
+
+        // Own log source: a ManualLogSource registers with the log handlers on both BepInEx 5
+        // and BepInEx 6, so the logic never touches the per-generation plugin Logger property.
+        private readonly ManualLogSource _log = new ManualLogSource("Convoy");
+
+        // Cached IMGUI objects. Under IL2CPP every GUIStyle / delegate is a native interop
+        // allocation, so anything drawn every frame must be built once, not per frame.
+        private GUI.WindowFunction? _modalFn;
+        private GUIStyle? _statusStyle;
+        private GUIStyle? _statusShadowStyle;
 
         // Planning phase (only used for panel-triggered re-plans)
         private SyncProgress? _planProgress;
@@ -58,10 +79,10 @@ namespace Convoy
         private float IndentWidth => _skin!.U(28);
         private const int ModalId = 0x436F6E76; // unique window ID
 
-        private void Awake()
+        internal void Awake()
         {
-            _config = new ConvoyConfig(Config);
-            _engine = new SyncEngine(Logger, _config);
+            _config = new ConvoyConfig(_configFile);
+            _engine = new SyncEngine(_log, _config);
             _panel = new ConvoyPanel(
                 _config.PanelKeybind!,
                 () => StartPlanning(),
@@ -168,8 +189,8 @@ namespace Convoy
                 catch (Exception ex)
                 {
                     if (progress.CancellationRequested) { progress.Complete(SyncResult.Cancelled, "Sync cancelled"); return; }
-                    Logger.LogError($"Convoy plan failed: {ex.Message}");
-                    Logger.LogDebug(ex);
+                    _log.LogError($"Convoy plan failed: {ex.Message}");
+                    _log.LogDebug(ex);
                     engine.SendReport("failed", null, ex.Message);
                     progress.Complete(SyncResult.Failed, ex.Message);
                 }
@@ -253,7 +274,7 @@ namespace Convoy
             _execThread.Start();
         }
 
-        private void Update()
+        internal void Update()
         {
             // Suppress keybind while a modal overlay is showing
             if (_state != PluginState.AwaitingConfirmation && _state != PluginState.RestartRequired
@@ -415,8 +436,8 @@ namespace Convoy
                 }
                 catch (Exception ex)
                 {
-                    Logger.LogError($"Convoy sync failed: {ex.Message}");
-                    Logger.LogDebug(ex);
+                    _log.LogError($"Convoy sync failed: {ex.Message}");
+                    _log.LogDebug(ex);
                     engine.SendReport("failed", null, ex.Message);
                     progress.Complete(SyncResult.Failed, ex.Message);
                 }
@@ -453,8 +474,8 @@ namespace Convoy
                 catch (Exception ex)
                 {
                     if (progress.CancellationRequested) { progress.Complete(SyncResult.Cancelled, "Sync cancelled"); return; }
-                    Logger.LogError($"Convoy redownload failed: {ex.Message}");
-                    Logger.LogDebug(ex);
+                    _log.LogError($"Convoy redownload failed: {ex.Message}");
+                    _log.LogDebug(ex);
                     engine.SendReport("failed", null, ex.Message);
                     progress.Complete(SyncResult.Failed, ex.Message);
                 }
@@ -487,7 +508,7 @@ namespace Convoy
             return _skin;
         }
 
-        private void OnGUI()
+        internal void OnGUI()
         {
             var skin = EnsureSkin();
             if (_state == PluginState.RestartRequired ||
@@ -499,8 +520,17 @@ namespace Convoy
                 GUI.skin = skin.GuiSkin;
                 try
                 {
+                    // Cached once: per-frame interop/delegate allocations are wasteful, and under
+                    // IL2CPP they are native allocations. Il2CppInterop converts a managed
+                    // Action<int>; BepInEx 5 Unity needs the delegate constructed explicitly.
+                    if (_modalFn == null)
+#if NET10_0_OR_GREATER
+                        _modalFn = new Action<int>(DrawModalContent);
+#else
+                        _modalFn = new GUI.WindowFunction(DrawModalContent);
+#endif
                     GUI.ModalWindow(ModalId, new Rect(0, 0, Screen.width, Screen.height),
-                        DrawModalContent, "", skin.Overlay);
+                        _modalFn, "", skin.Overlay);
                 }
                 finally
                 {
@@ -526,21 +556,19 @@ namespace Convoy
                 var remaining = _statusExpiry - Time.realtimeSinceStartup;
                 var alpha = remaining < 2f ? remaining / 2f : 1f;
 
-                var style = new GUIStyle(GUI.skin.label)
+                _statusStyle ??= new GUIStyle(GUI.skin.label)
                 {
                     fontSize = 18,
                     fontStyle = FontStyle.Bold,
                     alignment = TextAnchor.UpperLeft,
-                    normal = { textColor = new Color(_statusColor.r, _statusColor.g, _statusColor.b, alpha) }
                 };
+                _statusShadowStyle ??= new GUIStyle(_statusStyle);
+                _statusStyle.normal.textColor = new Color(_statusColor.r, _statusColor.g, _statusColor.b, alpha);
+                _statusShadowStyle.normal.textColor = new Color(0, 0, 0, alpha * 0.8f);
 
                 var rect = new Rect(12, 12, 800, 40);
-                var shadowStyle = new GUIStyle(style)
-                {
-                    normal = { textColor = new Color(0, 0, 0, alpha * 0.8f) }
-                };
-                GUI.Label(new Rect(rect.x + 1, rect.y + 1, rect.width, rect.height), _statusText, shadowStyle);
-                GUI.Label(rect, _statusText, style);
+                GUI.Label(new Rect(rect.x + 1, rect.y + 1, rect.width, rect.height), _statusText, _statusShadowStyle);
+                GUI.Label(rect, _statusText, _statusStyle);
             }
         }
 
@@ -606,7 +634,7 @@ namespace Convoy
 
             float innerWidth = PanelWidth - Padding * 2 - s.U(20);
             var required = RequiredIds(plan);
-            var label = new GUIStyle(s.Label) { wordWrap = true };
+            var label = s.LabelWrap;
             var textWidth = innerWidth - IndentWidth;
             var warningHeight = label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth);
             var sharedHeight = label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth);

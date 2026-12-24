@@ -1,10 +1,21 @@
 <Project>
     <PropertyGroup>
+        <!-- SPT 3.x install (BepInEx 5 / Mono), used by the net472 target -->
         <TarkovDir Condition=" '$(TarkovDir)' == '' AND '$(TARKOV_DIR)' != '' ">$(TARKOV_DIR)</TarkovDir>
         <TarkovDir Condition=" '$(TarkovDir)' == '' ">$(MSBuildThisFileDirectory)..\..\</TarkovDir>
         <TarkovManagedDir Condition="'$(TarkovManagedDir)' == ''">$(TarkovDir)EscapeFromTarkov_Data\Managed\</TarkovManagedDir>
         <TarkovBepInExCoreDir Condition="'$(TarkovBepInExCoreDir)' == ''">$(TarkovDir)BepInEx\core\</TarkovBepInExCoreDir>
         <TarkovPluginsSPTDir Condition="'$(TarkovPluginsSPTDir)' == ''">$(TarkovDir)BepInEx\plugins\spt\</TarkovPluginsSPTDir>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <!-- SPT5 install (BepInEx 6 IL2CPP), used by the net6.0 target. The game has no
+             Managed folder there; Unity and game types come from the Il2CppInterop
+             assemblies BepInEx generates into BepInEx/interop on first launch. -->
+        <Spt5Dir Condition=" '$(Spt5Dir)' == '' AND '$(SPT5_DIR)' != '' ">$(SPT5_DIR)</Spt5Dir>
+        <Spt5Dir Condition=" '$(Spt5Dir)' == '' ">$(TarkovDir)</Spt5Dir>
+        <Spt5BepInExCoreDir Condition="'$(Spt5BepInExCoreDir)' == ''">$(Spt5Dir)BepInEx/core/</Spt5BepInExCoreDir>
+        <Spt5PluginsDir Condition="'$(Spt5PluginsDir)' == ''">$(Spt5Dir)BepInEx/plugins/sptushonka/</Spt5PluginsDir>
     </PropertyGroup>
 
     <PropertyGroup>
@@ -34,12 +45,6 @@
     </PropertyGroup>
 
     <PropertyGroup>
-        <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
         <Deterministic>true</Deterministic>
     </PropertyGroup>
-
-    <!-- Cross-platform net472 compilation -->
-    <ItemGroup>
-        <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net472" Version="1.0.3" PrivateAssets="all" />
-    </ItemGroup>
 </Project>

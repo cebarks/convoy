@@ -61,31 +61,46 @@ Before cutover, preserve the previous binaries, server config and compatible dat
 
 ## Installation
 
-Close the game. Install the standalone [Convoy v0.8.1 package](https://github.com/cebarks/convoy/releases/tag/v0.8.1) with [Quartermaster v0.6.0](https://github.com/cebarks/quartermaster/releases/tag/v0.6.0). For a local source build with `DeployAfterBuild=false`, the two inputs are `Convoy/bin/Release/Convoy.dll` and `Convoy/bin/Release/System.IO.Hashing.dll`, placed at `BepInEx/plugins/Convoy/Convoy.dll` and `BepInEx/plugins/Convoy/System.IO.Hashing.dll` in the package. Do not include game assemblies or regression artifacts. The project derives the plugin version from Git tags.
+Convoy builds one plugin per SPT generation from the same source:
+
+- **SPT 3.x** (BepInEx 5, Mono): `Build/BepInEx/plugins/Convoy/` — `Convoy.dll` + `System.IO.Hashing.dll`
+- **SPT5** (BepInEx 6, IL2CPP): `Build-SPT5/BepInEx/plugins/Convoy/` — `Convoy.dll` + `System.IO.Hashing.dll` + `Newtonsoft.Json.dll` (SPT5 no longer ships Newtonsoft.Json managed, so the plugin brings its own)
+
+Close the game. Install the standalone [Convoy v0.8.1 package](https://github.com/cebarks/convoy/releases/tag/v0.8.1) with [Quartermaster v0.6.0](https://github.com/cebarks/quartermaster/releases/tag/v0.6.0). For a local source build with `DeployAfterBuild=false`, copy the files above to `BepInEx/plugins/Convoy/` in the package. Do not include game assemblies or regression artifacts. The project derives the plugin version from Git tags.
 
 Convoy uses the active SPT server origin. Keep existing client configuration. Allow room for private transfer staging and temporary apply/rollback copies. Retry/relaunch after an interruption; a verified completed object is not fetched again. Let the server finish initial publication, and ask the administrator to rehash and republish following out-of-band content edits.
 
 ## Building
 
-Requires .NET SDK (targets net472).
+Requires .NET SDK. The project multi-targets: `net472` for SPT 3.x (BepInEx 5) and `net10.0` for SPT5 (BepInEx 6, IL2CPP — the game ships a .NET 10 runtime). Each target resolves its game DLLs from a different install:
 
 ```bash
-dotnet build Convoy/Convoy.csproj -c Release -p:TarkovDir=/path/to/spt/ -p:DeployAfterBuild=false
+dotnet build Convoy/Convoy.csproj -c Release \
+  -p:TarkovDir=/path/to/spt3/ -p:Spt5Dir=/path/to/spt5/ -p:DeployAfterBuild=false
 ```
 
-See the standalone package layout above. The safe local build does not deploy to a game installation.
+`TarkovDir` (or `TARKOV_DIR`) points at the SPT 3.x install; `Spt5Dir` (or `SPT5_DIR`) at the SPT5 install. Both need a trailing slash. The net10.0 target references the Il2CppInterop assemblies in `BepInEx/interop/` (Unity + game types) and `BepInEx/plugins/sptushonka/SPTushonka.Common.dll` — the SPT5 successor of `spt-common`. **BepInEx generates `BepInEx/interop/` on the game's first launch** — launch the game once before building net10.0 for a fresh install. The code picks the right `RequestHandler` per target via `Platform.cs`, and the plugin entry point per BepInEx generation via `ConvoyShell.cs` (`BaseUnityPlugin` on 5, `BasePlugin` + injected `MonoBehaviour` component on 6).
 
-By default the project resolves game DLLs by looking two directories up from the project root (assumes you cloned inside the SPT directory tree). Set `TarkovDir` or the `TARKOV_DIR` env var to override.
+By default the project resolves SPT 3.x game DLLs by looking two directories up from the project root (assumes you cloned inside the SPT directory tree). Set `TarkovDir` or the `TARKOV_DIR` env var to override.
 
 CI builds use stub assemblies (`-p:UseStubs=true`) to avoid needing copyrighted game DLLs.
 
 ## Sync regression test
 
-Build Convoy in Release against a real SPT installation with `DeployAfterBuild=false`, then run the loopback test with Mono:
+Build Convoy in Release against real SPT installations with `DeployAfterBuild=false`, then run the loopback test. For SPT5 (net10.0) with `dotnet` — the fixture binds to the `BackendUrl` passed in `-config`, so use a free fixed port:
 
 ```bash
-dotnet build tests/SyncRegression/SyncRegression.csproj -c Release
-MONO_PATH="$PWD/Convoy/bin/Release" mono tests/SyncRegression/bin/Release/SyncRegression.exe \
+dotnet build tests/SyncRegression/SyncRegression.csproj -c Release -p:TarkovDir=/path/to/spt3/ -p:Spt5Dir=/path/to/spt5/
+dotnet tests/SyncRegression/bin/Release/net10.0/SyncRegression.dll \
+  '-config={"BackendUrl":"http://127.0.0.1:47921","Version":"live"}' '-token=convoy-regression-fixture'
+```
+
+On SPT5 the request handler fixes `Host`/`SessionId` from `-config`/`-token` (readonly fields), so the few origin-change simulation cases report "case skipped"; every other case runs in-process.
+
+For SPT 3.x (net472) with Mono:
+
+```bash
+MONO_PATH="$PWD/Convoy/bin/Release/net472" mono tests/SyncRegression/bin/Release/net472/SyncRegression.exe \
   '-config={"BackendUrl":"http://127.0.0.1:1","Version":"live"}' '-token=convoy-regression-fixture'
 ```
 

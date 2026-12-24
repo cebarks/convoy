@@ -56,7 +56,7 @@ namespace Convoy
         public GUISkin GuiSkin = null!;
         public GUIStyle Window = null!, Shadow = null!, Title = null!, VersionText = null!, CloseButton = null!;
         public GUIStyle TabBar = null!, Tab = null!, TabActive = null!;
-        public GUIStyle Card = null!, SectionHeader = null!, GroupHeader = null!, Label = null!, Muted = null!, Small = null!, Value = null!;
+        public GUIStyle Card = null!, SectionHeader = null!, GroupHeader = null!, Label = null!, LabelWrap = null!, Muted = null!, Small = null!, Value = null!;
         public GUIStyle GreenText = null!, YellowText = null!, RedText = null!;
         public GUIStyle BadgeGreen = null!, BadgeYellow = null!, BadgeRed = null!, BadgeNeutral = null!;
         public GUIStyle Button = null!, ButtonAccent = null!, ButtonDanger = null!, Ghost = null!, Row = null!, Icon = null!;
@@ -153,6 +153,8 @@ namespace Convoy
             GroupHeader.hover.textColor = Color.white;
             GroupHeader.hover.background = hoverTex;
             Label = Text(13, TextColor);
+            LabelWrap = Text(13, TextColor);
+            LabelWrap.wordWrap = true;
             Label.padding = Pad(2);
             Muted = Text(13, MutedColor);
             Muted.padding = Pad(2);

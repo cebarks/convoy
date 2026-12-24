@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- Interrupt blocked download/error response bodies promptly on cancel or deadline under .NET Core: `HttpWebRequest.Abort` alone does not unblock a mid-read, so the response is now also closed (mono tolerated the old behaviour).
+- Run the 16-object download wave on dedicated long-running tasks so .NET Core thread-pool ramp-up no longer throttles concurrent object downloads below the advertised 16.
 - Reject replayed overwrite approvals unless their exact identity was offered by the captured plan, and reject duplicate or unused approvals before mutation.
 - Preserve excluded-file current ownership evidence when its contributor changes: retain the survivor's own record or select one intact prior record deterministically. If no surviving contributor advertises the path, including when the last contributor drops it without changing version, leave its bytes untouched but stop tracking it.
 - Make original recovery paths copyable from the F9 Status panel, including bundle-only updates and multiple backups.

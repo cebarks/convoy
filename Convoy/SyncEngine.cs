@@ -112,7 +112,7 @@ namespace Convoy
             _gameRoot = Paths.GameRootPath;
         }
 
-        private static Uri ConfiguredOrigin() => FileDelivery.Origin(SPT.Common.Http.RequestHandler.Host);
+        private static Uri ConfiguredOrigin() => FileDelivery.Origin(Platform.ServerHost);
         private static string OriginName(Uri origin) => origin.GetLeftPart(UriPartial.Authority);
         private static bool IsLegacy(ModFileState f) => f.Legacy == null && !SyncFiles.Configuration(f.Path)
             && (f.Sha256 != null || !DeliveryManifest.Hex(f.Hash, 32));
@@ -666,7 +666,7 @@ namespace Convoy
             var failures = new ConcurrentQueue<Exception>();
             var workerCount = Math.Min(DownloadWorkers, unique.Length);
             var next = workerCount - 1;
-            var workers = Enumerable.Range(0, workerCount).Select(first => Task.Run(() =>
+            var workers = Enumerable.Range(0, workerCount).Select(first => Task.Factory.StartNew(() =>
             {
                 // Each worker reuses its own slot without changing the game's ServicePoint limits.
                 var connectionGroup = "io.cebarks.convoy.objects." + first.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -678,7 +678,7 @@ namespace Convoy
                     catch (Exception ex) { failures.Enqueue(ex); return; }
                     if (!failures.IsEmpty) return;
                 }
-            })).ToArray();
+            }, default(CancellationToken), TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
             Task.WaitAll(workers);
             cancel.ThrowIfCancellationRequested();
             if (failures.TryPeek(out var failure)) throw failure;
@@ -729,7 +729,7 @@ namespace Convoy
             {
                 var report = new Dictionary<string, object>
                 {
-                    ["aid"] = SPT.Common.Http.RequestHandler.SessionId,
+                    ["aid"] = Platform.SessionId,
                     ["result"] = result,
                     ["client_version"] = VersionInfo.Version,
                 };

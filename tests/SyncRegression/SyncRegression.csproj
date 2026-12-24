@@ -1,14 +1,35 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
-        <TargetFramework>net472</TargetFramework>
+        <!-- net472 runs under Mono against the SPT 3.x build; net10.0 runs under dotnet against SPT5. -->
+        <TargetFrameworks>net472;net10.0</TargetFrameworks>
         <OutputType>Exe</OutputType>
         <ConvoyBuildDir Condition="'$(ConvoyBuildDir)' == ''">$(MSBuildThisFileDirectory)../../Convoy/bin/Release</ConvoyBuildDir>
+        <Spt5InteropDir Condition="'$(Spt5InteropDir)' == ''">$(Spt5Dir)BepInEx/interop/</Spt5InteropDir>
     </PropertyGroup>
-    <ItemGroup>
-        <Reference Include="Convoy" HintPath="$(ConvoyBuildDir)/Convoy.dll" Private="false" />
-        <Reference Include="BepInEx" HintPath="$(ConvoyBuildDir)/BepInEx.dll" Private="false" />
-        <Reference Include="Newtonsoft.Json" HintPath="$(ConvoyBuildDir)/Newtonsoft.Json.dll" Private="false" />
-        <Reference Include="System.Memory" HintPath="$(ConvoyBuildDir)/System.Memory.dll" Private="false" />
-        <Reference Include="System.IO.Hashing" HintPath="$(ConvoyBuildDir)/System.IO.Hashing.dll" Private="false" />
+
+    <ItemGroup Condition="'$(TargetFramework)' == 'net472'">
+        <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net472" Version="1.0.3" PrivateAssets="all" />
+        <Reference Include="Convoy" HintPath="$(ConvoyBuildDir)/net472/Convoy.dll" Private="false" />
+        <Reference Include="BepInEx" HintPath="$(ConvoyBuildDir)/net472/BepInEx.dll" Private="false" />
+        <Reference Include="Newtonsoft.Json" HintPath="$(ConvoyBuildDir)/net472/Newtonsoft.Json.dll" Private="false" />
+        <Reference Include="System.Memory" HintPath="$(ConvoyBuildDir)/net472/System.Memory.dll" Private="false" />
+        <Reference Include="System.IO.Hashing" HintPath="$(ConvoyBuildDir)/net472/System.IO.Hashing.dll" Private="false" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+        <!-- Private=true so these land in deps.json and are copied next to the test; the
+             reflection-based RequestHandler fixture and Convoy's own deps must resolve at runtime. -->
+        <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+        <PackageReference Include="System.IO.Hashing" Version="9.0.13" />
+        <Reference Include="Convoy" HintPath="$(ConvoyBuildDir)/net10.0/Convoy.dll" />
+        <Reference Include="BepInEx.Core" HintPath="$(Spt5BepInExCoreDir)BepInEx.Core.dll" />
+        <Reference Include="BepInEx.Unity.IL2CPP" HintPath="$(Spt5BepInExCoreDir)BepInEx.Unity.IL2CPP.dll" />
+        <Reference Include="Il2CppInterop.Runtime" HintPath="$(Spt5BepInExCoreDir)Il2CppInterop.Runtime.dll" />
+        <Reference Include="Microsoft.Extensions.Logging.Abstractions" HintPath="$(Spt5BepInExCoreDir)Microsoft.Extensions.Logging.Abstractions.dll" />
+        <Reference Include="UnityEngine" HintPath="$(Spt5InteropDir)UnityEngine.dll" />
+        <Reference Include="UnityEngine.CoreModule" HintPath="$(Spt5InteropDir)UnityEngine.CoreModule.dll" />
+        <Reference Include="UnityEngine.IMGUIModule" HintPath="$(Spt5InteropDir)UnityEngine.IMGUIModule.dll" />
+        <Reference Include="UnityEngine.TextRenderingModule" HintPath="$(Spt5InteropDir)UnityEngine.TextRenderingModule.dll" />
+        <Reference Include="SPTushonka.Common" HintPath="$(Spt5PluginsDir)SPTushonka.Common.dll" />
     </ItemGroup>
 </Project>

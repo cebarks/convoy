@@ -29,6 +29,21 @@ internal static class Program
     private const string Bundle = "SPT_Runtime/user/cache/bundles/fixture.bundle";
     private const string Managed = "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll";
     private const string Config = "BepInEx/config/fixture.cfg";
+#if NET10_0_OR_GREATER
+    // SPT5's RequestHandler fixes Host/SessionId from -config/-token at process start (readonly fields).
+    private const bool FixedOrigin = true;
+    private static string _configuredHost = "";
+#else
+    private const bool FixedOrigin = false;
+#endif
+    // The plugin logic type the confirmation/verification tests poke via reflection: on SPT 3.x
+    // that is ConvoyPlugin itself; on SPT5 the logic lives in ConvoyLogic behind the thin shell.
+    private static readonly Type PluginType =
+#if NET10_0_OR_GREATER
+        typeof(SyncEngine).Assembly.GetType("Convoy.ConvoyLogic", true)!;
+#else
+        typeof(ConvoyPlugin);
+#endif
     private const string Abc = "06b05ab6733a618578af5f94892f3950";
     private const string Empty = "99aa06d3014798d86001c324468d497f";
     private const string LargeDigest = "8c5a2179ae9f1c910939aaa27d431ff2";
@@ -36,7 +51,7 @@ internal static class Program
 
     private static object? ConfirmationPolicy(string name, params object[] args)
     {
-        var method = typeof(ConvoyPlugin).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+        var method = PluginType.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
         Check(method != null, "missing pure confirmation policy: " + name);
         return method!.Invoke(null, args);
     }
@@ -145,9 +160,18 @@ internal static class Program
     {
         var childRoot = Environment.GetEnvironmentVariable("CONVOY_CHILD_ROOT");
         if (childRoot != null) return GameFixture.Child(childRoot);
+#if NET10_0_OR_GREATER
+        // On SPT5 RequestHandler initializes Host/SessionId from -config/-token at type init and
+        // both are readonly; the fixture must bind to the configured BackendUrl and SessionId
+        // already carries the -token value.
+        var handler = Assembly.Load("SPTushonka.Common").GetType("SPTushonka.Common.Http.RequestHandler", true)!;
+        _configuredHost = (string)handler.GetField("Host")!.GetValue(null)!;
+        using var server = new DownloadFixture(_configuredHost);
+#else
         using var server = new DownloadFixture();
         var handler = Assembly.Load("spt-common").GetType("SPT.Common.Http.RequestHandler", true)!;
         handler.GetField("SessionId")!.SetValue(null, "convoy-regression-fixture");
+#endif
         var tests = new List<(string Name, Action<GameFixture> Run)>
         {
             ("replay old consent through unchanged plan", g => g.ReplayOldConsent()),
@@ -521,7 +545,16 @@ internal static class Program
             OriginalState = ReadState();
         }
 
+#if NET10_0_OR_GREATER
+        private static void Host(string value)
+        {
+            // Host is readonly on SPT5 (fixed by -config at process start); re-pointing to the
+            // configured origin is a no-op, a different origin cannot be simulated in-process.
+            if (value != _configuredHost) throw new InvalidOperationException("origin is fixed on SPT5: " + value);
+        }
+#else
         private static void Host(string value) => Assembly.Load("spt-common").GetType("SPT.Common.Http.RequestHandler", true)!.GetField("Host")!.SetValue(null, value);
+#endif
         private static ManifestMod Required() => new ManifestMod { Id = Id }.Add(First, "abc");
         private static ManifestMod Optional(long id = Id + 1) => new ManifestMod { Id = id, Optional = true };
         private void Fresh() { File.Delete(StateFile); File.Delete(Path.Combine(_root, Old)); }
@@ -681,7 +714,11 @@ internal static class Program
             var paths = new[] { First };
             if (mode == "bytes") Write(First, "late");
             if (mode == "state") { var state = ConvoyState.Load(); state.SkippedMods.Add(Id); state.Save(); before = ReadState(); }
-            if (mode == "origin") Host("http://127.0.0.1:1");
+            if (mode == "origin")
+            {
+                if (FixedOrigin) { Console.WriteLine("    note: origin is fixed on SPT5, case skipped"); return; }
+                Host("http://127.0.0.1:1");
+            }
             if (mode == "publication") _server.Publish(Required().Add(Second, "def"));
             if (mode == "duplicate") paths = new[] { First, First };
             if (mode == "unknown") paths = new[] { Unrelated };
@@ -824,6 +861,7 @@ internal static class Program
 
         public void AutomaticLegacyFailure(string mode)
         {
+            if (FixedOrigin && mode == "origin") { Console.WriteLine("    note: origin is fixed on SPT5, case skipped"); return; }
             _server.Publish(Required());
             Write(First, "abc");
             _state.Mods.Single().Files.Clear();
@@ -952,9 +990,14 @@ internal static class Program
             PrintAssemblies();
             var url = Environment.GetEnvironmentVariable("CONVOY_CHILD_URL")!;
             Check(new Uri(url).IsLoopback, "child requires loopback");
+#if NET10_0_OR_GREATER
+            _configuredHost = (string)Assembly.Load("SPTushonka.Common").GetType("SPTushonka.Common.Http.RequestHandler", true)!.GetField("Host")!.GetValue(null)!;
+#endif
             Host(url);
+#if !NET10_0_OR_GREATER
             Assembly.Load("spt-common").GetType("SPT.Common.Http.RequestHandler", true)!
                 .GetField("SessionId")!.SetValue(null, "convoy-regression-fixture");
+#endif
             SetBepInExPath(nameof(Paths.GameRootPath), root);
             SetBepInExPath(nameof(Paths.ConfigPath), Path.Combine(root, "BepInEx", "config"));
             SetBepInExPath(nameof(Paths.BepInExConfigPath), Path.Combine(root, "BepInEx/config/BepInEx.cfg"));
@@ -978,7 +1021,15 @@ internal static class Program
 
         private Process StartChild(bool panel = false)
         {
+#if NET10_0_OR_GREATER
+            // ArgumentList passes each argument verbatim — no shell quoting to mangle the JSON.
+            var info = new ProcessStartInfo("dotnet") { UseShellExecute = false };
+            info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+            info.ArgumentList.Add($"-config={{\"BackendUrl\":\"{_configuredHost}\",\"Version\":\"live\"}}");
+            info.ArgumentList.Add("-token=convoy-regression-fixture");
+#else
             var info = new ProcessStartInfo("mono", "\"" + Assembly.GetExecutingAssembly().Location + "\" '-config={\"BackendUrl\":\"http://127.0.0.1:1\",\"Version\":\"live\"}' -token=convoy-regression-fixture") { UseShellExecute = false };
+#endif
             info.EnvironmentVariables["CONVOY_PANEL_CHILD"] = panel ? "1" : "0";
             info.EnvironmentVariables["CONVOY_CHILD_ROOT"] = _root;
             info.EnvironmentVariables["CONVOY_CHILD_URL"] = _server.Url;
@@ -1324,7 +1375,7 @@ internal static class Program
             Check(result == SyncResult.Replan, "repair did not see stale generation");
             Check(ReadState() == baseline && ReadIfPresent(Bundle) == null, "stale repair touched files/state");
             if (!bundlesOnly) Unchanged();
-            var route = typeof(ConvoyPlugin).GetMethod("OpenFreshChooserAfterReplan", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var route = PluginType.GetMethod("OpenFreshChooserAfterReplan", BindingFlags.NonPublic | BindingFlags.Static)!;
             Check((bool)route.Invoke(null, new object?[] { null })! && !(bool)route.Invoke(null, new object[] { bundlesOnly })!, "repair was routed into ordinary chooser");
             _server.ClearRequests();
             var retry = typeof(SyncEngine).GetMethod("ExecuteFreshRepair", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -2777,6 +2828,7 @@ internal static class Program
         {
             if (origin)
             {
+                if (FixedOrigin) { Console.WriteLine("    note: origin is fixed on SPT5, case skipped"); return; }
                 Fresh();
                 _server.Publish(Required());
                 var captured = Plan();
@@ -3000,8 +3052,8 @@ internal static class Program
             Check(Run() == SyncResult.RestartRequired, "startup fixture install failed");
             _server.ClearRequests();
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var type = typeof(ConvoyPlugin);
-            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+            var type = PluginType;
+            var plugin = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
             var file = new BepInEx.Configuration.ConfigFile(Path.Combine(_root, "BepInEx/config/startup.cfg"), false);
             var config = new ConvoyConfig(file);
             var property = typeof(ConvoyConfig).GetProperty("VerifyInstalledFilesOnStartup");
@@ -3077,8 +3129,8 @@ internal static class Program
             Write(First, "xyz");
             var pending = Verify();
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var type = typeof(ConvoyPlugin);
-            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+            var type = PluginType;
+            var plugin = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
             var panel = new ConvoyPanel(null!, () => { }, () => { }, () => { }, () => false, () => false);
             typeof(ConvoyPanel).GetMethod("UpdateVerification")!.Invoke(panel, new[] { prior });
             type.GetField("_panel", flags)!.SetValue(plugin, panel);
@@ -3103,8 +3155,8 @@ internal static class Program
             Write(First, "xyz");
             _server.ClearRequests();
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(ConvoyPlugin));
-            var type = typeof(ConvoyPlugin);
+            var plugin = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(PluginType);
+            var type = PluginType;
             var panel = new ConvoyPanel(null!, () => { }, () => { }, () => { }, () => false, () => false);
             panel.UpdateState(ConvoyState.Load());
             var draft = (ConvoyState)typeof(ConvoyPanel).GetField("_state", flags)!.GetValue(panel)!;
@@ -3136,8 +3188,8 @@ internal static class Program
             var state = ReadState();
             _server.Publish(Required().Add(Bundle, "mixed bundle"));
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            var plugin = (ConvoyPlugin)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(ConvoyPlugin));
-            var pluginType = typeof(ConvoyPlugin);
+            var plugin = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(PluginType);
+            var pluginType = PluginType;
             void Dispatch() => pluginType.GetMethod("StartRedownload", flags)!.Invoke(plugin, new object[] { true });
             var panel = new ConvoyPanel(null!, () => { }, Dispatch, () => { }, () => false, () => false);
             panel.UpdateState(ConvoyState.Load());
@@ -3227,6 +3279,7 @@ internal static class Program
 
         public void Live(string url, bool matching)
         {
+            if (FixedOrigin && url != _configuredHost) { Console.WriteLine("    note: live publisher origin differs from the fixed -config origin on SPT5, case skipped"); return; }
             var address = new Uri(url);
             Check(address.Scheme == "http" && address.IsLoopback && address.AbsolutePath == "/", "live fixture must be a loopback origin");
             Fresh();
@@ -3289,13 +3342,17 @@ internal static class Program
         public volatile Action? ObjectRequested;
         public string Url { get; }
 
-        public DownloadFixture()
+        public DownloadFixture(string? bindUrl = null)
         {
-            var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            Url = $"http://127.0.0.1:{port}";
+            if (bindUrl == null)
+            {
+                var probe = new TcpListener(IPAddress.Loopback, 0);
+                probe.Start();
+                var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                probe.Stop();
+                Url = $"http://127.0.0.1:{port}";
+            }
+            else Url = bindUrl;
             _listener.Prefixes.Add(Url + "/");
             _listener.Start();
             _worker = new Thread(Serve) { IsBackground = true };

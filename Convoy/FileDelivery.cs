@@ -152,9 +152,13 @@ namespace Convoy
             // timeout longer so a deadline is consistently distinguishable from a transport error.
             deadline.CancelAfter(TimeSpan.FromSeconds(budget));
             using var registration = deadline.Token.Register(request.Abort);
+            // On .NET Core, Abort does not unblock a response body already mid-read; closing the
+            // response is what actually interrupts it (mono tolerated Abort alone).
+            HttpWebResponse? opened = null;
+            using var bodyRegistration = deadline.Token.Register(() => { try { opened?.Close(); } catch { } });
             try
             {
-                using var response = Open(request);
+                using var response = opened = Open(request);
                 if (tag == null && ((int)response.StatusCode == 404 || (int)response.StatusCode == 410 || (int)response.StatusCode == 303))
                     throw new IOException("Convoy v3 is unavailable on this server. Upgrade Quartermaster and install the standalone Convoy client with the game closed: https://github.com/cebarks/convoy#installation");
                 CheckStatus(response);
@@ -165,7 +169,7 @@ namespace Convoy
                 Require(response, HttpStatusCode.OK);
                 return new ManifestResponse(ReadManifest(origin, response, deadline.Token));
             }
-            catch (Exception ex) when (ex is IOException || ex is WebException || ex is OperationCanceledException)
+            catch (Exception ex) when (ex is IOException || ex is WebException || ex is OperationCanceledException || ex is ObjectDisposedException)
             {
                 cancel.ThrowIfCancellationRequested();
                 if (deadline.IsCancellationRequested) throw new DeliveryFailure("catalog request timed out", transient: true);
@@ -319,6 +323,8 @@ namespace Convoy
             if (!append) initialCacheBytes = 0;
             progress?.StartObject(asset.Xxh3_128, initialCacheBytes, reused - initialCacheBytes);
             using var stream = response.GetResponseStream();
+            // Closing the body on cancel is what interrupts a blocked Read under .NET Core.
+            using var bodyRegistration = cancel.Register(() => { try { stream.Close(); } catch { } });
             long length = reused;
             var checkpoint = false;
             try
@@ -332,7 +338,7 @@ namespace Convoy
                     progress?.BeforeObjectRead?.Invoke(length);
                     int count;
                     try { count = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, asset.Length - length)); }
-                    catch (IOException ex) { throw new EndOfStreamException("Interrupted Convoy object: " + asset.Path, ex); }
+                    catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException) { throw new EndOfStreamException("Interrupted Convoy object: " + asset.Path, ex); }
                     if (count == 0) throw new EndOfStreamException("Truncated Convoy object: " + asset.Path);
                     file.Write(buffer, 0, count);
                     progress?.Receive(asset.Xxh3_128, count);
